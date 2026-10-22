@@ -1,0 +1,785 @@
+<style>
+/* ===== 统计页面专属样式 ===== */
+.stat-kpi-row { margin-bottom: 15px; }
+.stat-kpi {
+    text-align: center; padding: 18px 10px; border-radius: 4px;
+    background: #fff; border: 1px solid #e6e6e6; transition: box-shadow .2s;
+}
+.stat-kpi:hover { box-shadow: 0 2px 8px rgba(0,0,0,.08); }
+.stat-kpi .num { font-size: 26px; font-weight: 600; line-height: 1.2; }
+.stat-kpi .label { color: #888; font-size: 12px; margin-top: 6px; }
+.stat-kpi.kpi-in   .num { color: #1e9fff; }
+.stat-kpi.kpi-out  .num { color: #5FB878; }
+.stat-kpi.kpi-conn .num { color: #ffb800; }
+.stat-kpi.kpi-block .num { color: #ff5722; }
+
+.stat-toolbar {
+    background: #fff; padding: 10px 15px; border: 1px solid #e6e6e6;
+    border-radius: 4px 4px 0 0; border-bottom: none; overflow: hidden;
+}
+.stat-toolbar .layui-input-inline { width: 180px; margin-right: 10px; }
+.stat-toolbar .toolbar-right { float: right; }
+
+/* 端口流量条（展开明细里用） */
+.flow-bar-wrap { background: #f0f0f0; border-radius: 10px; height: 8px; overflow: hidden; min-width: 80px; }
+.flow-bar { height: 100%; background: linear-gradient(90deg, #1e9fff, #5FB878); }
+
+/* 连接状态点 */
+.dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 8px; vertical-align: middle; }
+.dot-on  { background: #1f2329; box-shadow: 0 0 0 2px #1f2329; }
+.dot-off { background: #cfd3d9; }
+
+/* 被拦截行高亮 */
+tr.row-blocked { background: #fff1f0; }
+tr.row-blocked:hover { background: #ffe7e6 !important; }
+
+/* 相对时间小字 */
+.rel-time { color: #999; font-size: 12px; margin-left: 4px; }
+
+/* 空数据提示 */
+.stat-empty { text-align: center; color: #999; padding: 30px 0; }
+
+/* Tab 切换 */
+.stat-tabs {
+    display: flex; gap: 0; margin: 20px 0 15px;
+    border-bottom: 2px solid #e4e7ed;
+}
+.stat-tab {
+    padding: 10px 24px; background: none; border: none; cursor: pointer;
+    font-size: 15px; font-weight: 500; color: #666;
+    border-bottom: 2px solid transparent; margin-bottom: -2px;
+    transition: all .15s;
+}
+.stat-tab:hover { color: #1677ff; }
+.stat-tab.active {
+    color: #1677ff; font-weight: 600;
+    border-bottom-color: #1677ff;
+}
+
+/* 端口号徽章 */
+.port-badge {
+    display: inline-block; min-width: 48px; text-align: center;
+    padding: 3px 10px; border-radius: 4px;
+    background: #1677ff; color: #fff; font-weight: 600; font-size: 13px;
+    font-family: 'SF Mono', Consolas, monospace;
+}
+.port-badge-off {
+    background: #e4e7ed; color: #999; font-weight: 400;
+}
+
+/* 可排序列 */
+th.sortable { cursor: pointer; user-select: none; }
+th.sortable:hover { color: #1677ff; }
+th.sortable .sort-arrow { font-size: 14px; margin-left: 4px; color: #c0c4cc; }
+th.sortable.asc .sort-arrow::before { content: '↓'; }
+th.sortable.desc .sort-arrow::before { content: '↑'; }
+th.sortable.asc, th.sortable.desc { color: #1677ff; font-weight: 600; }
+th.sortable.asc .sort-arrow, th.sortable.desc .sort-arrow { color: #1677ff; }
+
+/* 分页 */
+.stat-pager {
+    background: #fff; border: 1px solid #e6e6e6; border-top: none;
+    border-radius: 0 0 4px 4px; padding: 10px 15px; text-align: right;
+}
+.stat-pager button {
+    display: inline-block; padding: 0 12px; height: 28px; line-height: 28px;
+    border: 1px solid #e6e6e6; background: #fff; cursor: pointer;
+    border-radius: 3px; margin: 0 2px; font-size: 12px;
+}
+.stat-pager button:hover:not(:disabled) { border-color: #1e9fff; color: #1e9fff; }
+.stat-pager button.cur { background: #1e9fff; color: #fff; border-color: #1e9fff; }
+.stat-pager button:disabled { color: #ccc; cursor: not-allowed; }
+.stat-pager .pager-info { margin-right: 10px; color: #888; font-size: 12px; }
+</style>
+
+<div class="layui-fluid">
+
+    <!-- ============ KPI 概览卡片 ============ -->
+    <div class="layui-row layui-col-space15 stat-kpi-row">
+        <div class="layui-col-md3 layui-col-sm6">
+            <div class="stat-kpi kpi-in">
+                <div class="num" id="kpi-in">-</div>
+                <div class="label">总流入流量</div>
+            </div>
+        </div>
+        <div class="layui-col-md3 layui-col-sm6">
+            <div class="stat-kpi kpi-out">
+                <div class="num" id="kpi-out">-</div>
+                <div class="label">总流出流量</div>
+            </div>
+        </div>
+        <div class="layui-col-md3 layui-col-sm6">
+            <div class="stat-kpi kpi-conn">
+                <div class="num" id="kpi-conn">-</div>
+                <div class="label">当前连接数</div>
+            </div>
+        </div>
+        <div class="layui-col-md3 layui-col-sm6">
+            <div class="stat-kpi kpi-block">
+                <div class="num" id="kpi-block">-</div>
+                <div class="label">被拦截 / 总访问</div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ============ Tab 切换 ============ -->
+    <div class="stat-tabs">
+        <button class="stat-tab active" data-tab="port">端口流量统计</button>
+        <button class="stat-tab" data-tab="access">访问来源记录</button>
+    </div>
+
+    <!-- ============ 端口流量统计 ============ -->
+    <div id="port-section">
+    <div class="stat-toolbar">
+        <span style="line-height: 38px; color:#666;">活跃端口：<b id="kpi-port">-</b></span>
+        <span style="margin-left: 20px; line-height: 38px;">
+            <label><input type="checkbox" id="only-active"> 只看活跃</label>
+        </span>
+        <span class="toolbar-right">
+            <button class="layui-btn layui-btn-sm layui-btn-danger" id="btn-reset-ports">
+                <i class="layui-icon layui-icon-delete"></i> 清空端口流量
+            </button>
+            <button class="layui-btn layui-btn-sm layui-btn-primary" id="btn-refresh">
+                <i class="layui-icon layui-icon-refresh"></i> 刷新
+            </button>
+            <button class="layui-btn layui-btn-sm layui-btn-primary" id="btn-auto-refresh">
+                <i class="layui-icon layui-icon-time"></i> 自动刷新：关
+            </button>
+        </span>
+    </div>
+    <table class="layui-table" lay-skin="line" style="border-radius: 0 0 4px 4px;" id="port-table">
+        <thead>
+            <tr>
+                <th class="sortable" data-sort="port" style="width:100px;">端口 <span class="sort-arrow"></span></th>
+                <th class="sortable" data-sort="pct" style="width:120px;">流量占比 <span class="sort-arrow"></span></th>
+                <th class="sortable" data-sort="readBytes">流入 <span class="sort-arrow"></span></th>
+                <th class="sortable" data-sort="wroteBytes">流出 <span class="sort-arrow"></span></th>
+                <th class="sortable" data-sort="readMsgs">消息数(入/出) <span class="sort-arrow"></span></th>
+                <th class="sortable" data-sort="channels">当前连接 <span class="sort-arrow"></span></th>
+            </tr>
+        </thead>
+        <tbody id="port-tbody"></tbody>
+    </table>
+    </div><!-- /port-section -->
+
+    <!-- ============ 访问来源记录 ============ -->
+    <div id="access-section" style="display:none;">
+    <div class="stat-toolbar" style="display:flex; flex-wrap:nowrap; align-items:center; gap:6px; overflow-x:auto; white-space:nowrap;">
+        <input type="text" id="search-ip" class="layui-input" placeholder="来源IP过滤" style="width:120px; height:30px;">
+        <select id="filter-port" class="layui-input" style="width:100px; height:30px;">
+            <option value="">全部端口</option>
+        </select>
+        <select id="filter-lan" class="layui-input" style="width:100px; height:30px;">
+            <option value="">全部后端</option>
+        </select>
+        <select id="filter-client" class="layui-input" style="width:110px; height:30px;">
+            <option value="">全部客户端</option>
+        </select>
+        <label style="line-height:30px; white-space:nowrap; font-size:12px;">
+            <input type="checkbox" id="only-blocked"> 被拦截
+        </label>
+        <div class="layui-btn-group">
+            <button class="layui-btn layui-btn-sm layui-btn-primary time-quick" data-days="0" style="padding:0 8px;">今天</button>
+            <button class="layui-btn layui-btn-sm layui-btn-primary time-quick" data-days="2" style="padding:0 8px;">近2天</button>
+            <button class="layui-btn layui-btn-sm layui-btn-primary time-quick" data-days="3" style="padding:0 8px;">近3天</button>
+            <button class="layui-btn layui-btn-sm layui-btn-primary time-quick" data-days="7" style="padding:0 8px;">近7天</button>
+            <button class="layui-btn layui-btn-sm layui-btn-primary time-quick" data-days="-1" style="padding:0 8px;">全部</button>
+        </div>
+        <input type="datetime-local" id="time-from" class="layui-input" style="width:150px; height:30px;" title="开始时间">
+        <span style="color:#999; font-size:12px;">至</span>
+        <input type="datetime-local" id="time-to" class="layui-input" style="width:150px; height:30px;" title="结束时间">
+        <span style="flex:1;"></span>
+        <span style="color:#999; white-space:nowrap; font-size:12px;">共 <b id="access-total">0</b> 条</span>
+        <button class="layui-btn layui-btn-sm layui-btn-primary" id="btn-refresh-access">
+            <i class="layui-icon layui-icon-refresh"></i> 刷新
+        </button>
+        <button class="layui-btn layui-btn-sm layui-btn-danger" id="btn-reset-access">
+            <i class="layui-icon layui-icon-delete"></i> 清空
+        </button>
+    </div>
+    <table class="layui-table" lay-skin="line" id="access-table">
+        <thead>
+            <tr>
+                <th data-sort="ip" class="sortable">来源 IP <span class="sort-arrow"></span></th>
+                <th data-sort="region" class="sortable">归属地 <span class="sort-arrow"></span></th>
+                <th data-sort="port" class="sortable">目标端口 <span class="sort-arrow"></span></th>
+                <th data-sort="clientName" class="sortable">客户端 <span class="sort-arrow"></span></th>
+                <th data-sort="mappingName" class="sortable">代理名称 <span class="sort-arrow"></span></th>
+                <th data-sort="lan" class="sortable">后端地址 <span class="sort-arrow"></span></th>
+                <th data-sort="accessCount" class="sortable">访问次数 <span class="sort-arrow"></span></th>
+                <th data-sort="blockedCount" class="sortable">被拦截 <span class="sort-arrow"></span></th>
+                <th data-sort="readBytes" class="sortable">流入 <span class="sort-arrow"></span></th>
+                <th data-sort="wroteBytes" class="sortable">流出 <span class="sort-arrow"></span></th>
+                <th data-sort="firstTime" class="sortable">首次访问 <span class="sort-arrow"></span></th>
+                <th data-sort="lastTime" class="sortable">最近访问 <span class="sort-arrow"></span></th>
+            </tr>
+        </thead>
+        <tbody id="access-tbody"></tbody>
+    </table>
+    <div class="stat-pager" style="display:flex; align-items:center; gap:10px; justify-content:flex-end;">
+        <span style="color:#888; font-size:12px;">每页</span>
+        <select id="page-size" class="layui-input" style="width:80px; height:28px; line-height:28px;">
+            <option value="10">10</option>
+            <option value="20" selected>20</option>
+            <option value="50">50</option>
+            <option value="100">100</option>
+            <option value="500">500</option>
+        </select>
+        <span class="pager-info" id="pager-info"></span>
+        <button id="pager-prev">上一页</button>
+        <span id="pager-nums"></span>
+        <button id="pager-next">下一页</button>
+    </div>
+    </div><!-- /access-section -->
+
+    <div style="text-align:center; color:#bbb; font-size:12px; margin-top:20px;" id="last-update"></div>
+</div>
+
+<script>
+// ============ 工具函数 ============
+function bytesToSize(bytes) {
+    if (!bytes || bytes <= 0) return '0 B';
+    var k = 1024, sizes = ['B','KB','MB','GB','TB'],
+        i = Math.floor(Math.log(bytes) / Math.log(k));
+    if (i >= sizes.length) i = sizes.length - 1;
+    return (bytes / Math.pow(k, i)).toFixed(i === 0 ? 0 : 1) + ' ' + sizes[i];
+}
+
+function formatTime(ts) {
+    if (!ts) return '-';
+    var d = new Date(ts);
+    function pad(n){ return n < 10 ? '0'+n : n; }
+    return d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate())
+         + ' ' + pad(d.getHours())+':'+pad(d.getMinutes())+':'+pad(d.getSeconds());
+}
+
+function relTime(ts) {
+    if (!ts) return '';
+    var diff = Date.now() - ts;
+    if (diff < 0) diff = 0;
+    var sec = Math.floor(diff/1000);
+    if (sec < 60) return sec + '秒前';
+    var min = Math.floor(sec/60);
+    if (min < 60) return min + '分钟前';
+    var hr = Math.floor(min/60);
+    if (hr < 24) return hr + '小时前';
+    return Math.floor(hr/24) + '天前';
+}
+
+function escapeHtml(s) {
+    if (s == null) return '';
+    return String(s).replace(/[&<>"']/g, function(c){
+        return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
+    });
+}
+
+// ============ 渲染端口表 ============
+var portSortKey = 'readBytes';
+var portSortAsc = false;
+
+function updateSortArrows() {
+    $('#port-table th.sortable').each(function(){
+        var $th = $(this);
+        $th.removeClass('asc').removeClass('desc');
+        if ($th.attr('data-sort') === portSortKey) {
+            $th.addClass(portSortAsc ? 'asc' : 'desc');
+        }
+    });
+}
+function renderPortTable(data) {
+    var tbody = $('#port-tbody');
+    if (!data || data.length === 0) {
+        tbody.html('<tr><td colspan="6" class="stat-empty">暂无端口流量数据</td></tr>');
+        return;
+    }
+    var onlyActive = $('#only-active').is(':checked');
+    var rows = data.slice();
+    if (onlyActive) {
+        rows = rows.filter(function(d){ return d.channels > 0; });
+    }
+
+    // 计算总流入（所有端口之和），并给每行加 pct 字段
+    var totalRead = 0;
+    for (var i = 0; i < rows.length; i++) totalRead += rows[i].readBytes;
+    if (totalRead <= 0) totalRead = 1;
+    for (var i = 0; i < rows.length; i++) {
+        rows[i].pct = rows[i].readBytes / totalRead * 100;
+    }
+
+    // 排序
+    rows.sort(function(a,b){
+        var va = a[portSortKey] || 0, vb = b[portSortKey] || 0;
+        return portSortAsc ? va - vb : vb - va;
+    });
+
+    var html = '';
+    for (var i = 0; i < rows.length; i++) {
+        var d = rows[i];
+        var pct = d.pct.toFixed(1);
+        var on = d.channels > 0;
+        html += '<tr class="port-row" data-port="' + d.port + '" style="cursor:pointer;" title="点击展开查看各IP明细">'
+             +  '<td>' + (on
+             ? '<span class="port-badge">' + d.port + '</span>'
+             : '<span class="port-badge port-badge-off">' + d.port + '</span>')
+             +     ' <span style="color:#bbb; font-size:11px;">▸</span></td>'
+             +  '<td><b>' + pct + '%</b></td>'
+             +  '<td>' + bytesToSize(d.readBytes) + '</td>'
+             +  '<td>' + bytesToSize(d.wroteBytes) + '</td>'
+             +  '<td style="color:#888; font-size:12px;">' + (d.readMsgs||0) + ' / ' + (d.wroteMsgs||0) + '</td>'
+             +  '<td><span class="dot ' + (on ? 'dot-on' : 'dot-off') + '"></span>'
+             +     (on ? '<b style="color:#1f2329;">' + d.channels + '</b>' : '<span style="color:#bbb;">0</span>')
+             +  '</td>'
+             + '</tr>'
+             +  '<tr class="port-detail" data-port="' + d.port + '" style="display:none; background:#fafbfc;">'
+             +  '<td colspan="6" style="padding:10px 20px;">'
+             +  renderPortDetail(d.port)
+             +  '</td></tr>';
+    }
+    if (rows.length === 0) {
+        html = '<tr><td colspan="6" class="stat-empty">当前没有活跃端口</td></tr>';
+    }
+    tbody.html(html);
+
+    // 点击展开/收起
+    $('.port-row').click(function(){
+        var p = $(this).attr('data-port');
+        $('.port-detail[data-port="' + p + '"]').slideToggle(100);
+    });
+}
+
+// 渲染某端口下各源IP的流量明细
+function renderPortDetail(port) {
+    port = parseInt(port, 10);
+    // 从访问记录里筛选该端口的数据
+    var ips = [];
+    var portTotalRead = 0, portTotalWrote = 0;
+    var lanInfo = '';
+    for (var i = 0; i < lastAccessData.length; i++) {
+        var d = lastAccessData[i];
+        if (d.port === port) {
+            if (!lanInfo && d.lan) lanInfo = d.lan;
+            ips.push(d);
+            portTotalRead += d.readBytes || 0;
+            portTotalWrote += d.wroteBytes || 0;
+        }
+    }
+    if (ips.length === 0) {
+        var hint = '暂无外部来源 IP 访问记录';
+        if (lanInfo) hint += '（端口归属：' + escapeHtml(lanInfo) + '）';
+        return '<div style="color:#999; font-size:12px; padding:5px 0;">' + hint + '</div>';
+    }
+    ips.sort(function(a,b){ return (b.readBytes - a.readBytes); });
+    if (portTotalRead <= 0) portTotalRead = 1;
+
+    var html = '';
+    // 端口归属：客户端名称 / 代理名称 → 后端地址
+    var belongText = '';
+    if (lanInfo) {
+        var clientName = '';
+        var mappingName = '';
+        for (var k = 0; k < lastAccessData.length; k++) {
+            if (lastAccessData[k].port === port && lastAccessData[k].clientName) {
+                clientName = lastAccessData[k].clientName;
+                mappingName = lastAccessData[k].mappingName || '';
+                break;
+            }
+        }
+        var prefix = clientName;
+        if (mappingName) prefix += ' / ' + mappingName;
+        belongText = prefix ? (prefix + ' → ' + lanInfo) : lanInfo;
+        html += '<div style="font-size:12px; margin-bottom:6px;">'
+             +  '<span style="color:#666;">端口归属：</span>'
+             +  '<b style="color:#1677ff;">' + escapeHtml(belongText) + '</b></div>';
+    }
+    html += '<div style="font-size:12px; color:#666; margin-bottom:6px;">各来源 IP 访问分布（按流入排序）：</div>';
+    html += '<table style="width:100%; font-size:12px; border-collapse:collapse;">';
+    html += '<tr style="color:#999; background:#fafafa;"><td style="padding:4px 8px;">源 IP</td>'
+         +  '<td style="padding:4px 8px;">归属地</td>'
+         +  '<td style="padding:4px 8px; text-align:right;">访问次数</td>'
+         +  '<td style="padding:4px 8px; text-align:right;">流入</td>'
+         +  '<td style="padding:4px 8px; text-align:right;">流出</td>'
+         +  '<td style="padding:4px 8px; text-align:right;">流入占比</td></tr>';
+    for (var j = 0; j < ips.length; j++) {
+        var ip = ips[j];
+        var ipct = (ip.readBytes / portTotalRead * 100).toFixed(1);
+        html += '<tr style="border-bottom:1px solid #f0f0f0;">'
+             +  '<td style="padding:4px 8px;"><b>' + escapeHtml(ip.ip) + '</b></td>'
+             +  '<td style="padding:4px 8px; color:#555;">' + (ip.region ? escapeHtml(ip.region) : '<span style="color:#ccc;">-</span>') + '</td>'
+             +  '<td style="padding:4px 8px; color:#888; text-align:right;">' + (ip.accessCount || 0) + ' 次</td>'
+             +  '<td style="padding:4px 8px; text-align:right;">' + bytesToSize(ip.readBytes) + '</td>'
+             +  '<td style="padding:4px 8px; text-align:right;">' + bytesToSize(ip.wroteBytes) + '</td>'
+             +  '<td style="padding:4px 8px; text-align:right; color:#1677ff; font-weight:500;">' + ipct + '%</td>'
+             +  '</tr>';
+    }
+    // 合计行
+    var totalCount = 0;
+    for (var k = 0; k < ips.length; k++) totalCount += (ips[k].accessCount || 0);
+    html += '<tr style="border-top:2px solid #1677ff; background:#f0f7ff; color:#333; font-weight:500;">'
+         +  '<td style="padding:5px 8px;"><b>合计</b></td>'
+         +  '<td style="padding:5px 8px; color:#888;">' + ips.length + ' 个IP</td>'
+         +  '<td style="padding:5px 8px; text-align:right;">' + totalCount + ' 次</td>'
+         +  '<td style="padding:5px 8px; text-align:right;"><b>' + bytesToSize(portTotalRead) + '</b></td>'
+         +  '<td style="padding:5px 8px; text-align:right;"><b>' + bytesToSize(portTotalWrote) + '</b></td>'
+         +  '<td style="padding:5px 8px; text-align:right; color:#1677ff;"><b>100%</b></td>'
+         +  '</tr>';
+    html += '</table>';
+    return html;
+}
+
+// ============ 访问表：过滤 + 排序 + 分页 ============
+var PAGE_SIZE = 20;
+var sortKey = 'accessCount';   // 默认按访问次数降序
+var sortDir = -1;              // -1 降序, 1 升序
+var currentPage = 1;
+var lastAccessData = [];
+
+function getFilteredSorted() {
+    var kw = ($('#search-ip').val() || '').trim();
+    var onlyBlocked = $('#only-blocked').is(':checked');
+    var portFilter = $('#filter-port').val() || '';
+    var lanFilter = $('#filter-lan').val() || '';
+    var clientFilter = $('#filter-client').val() || '';
+    var fromVal = $('#time-from').val();
+    var toVal = $('#time-to').val();
+    var fromTs = fromVal ? new Date(fromVal).getTime() : null;
+    var toTs = toVal ? new Date(toVal).getTime() : null;
+
+    var filtered = [];
+    for (var i = 0; i < lastAccessData.length; i++) {
+        var d = lastAccessData[i];
+        if (kw && String(d.ip).indexOf(kw) < 0) continue;
+        if (portFilter && String(d.port) !== portFilter) continue;
+        if (lanFilter && (d.lan || '') !== lanFilter) continue;
+        if (clientFilter && (d.clientName || '') !== clientFilter) continue;
+        if (onlyBlocked && (!d.blockedCount || d.blockedCount <= 0)) continue;
+        if (fromTs && d.lastTime < fromTs) continue;
+        if (toTs && d.lastTime > toTs) continue;
+        filtered.push(d);
+    }
+
+    filtered.sort(function(a, b) {
+        var av = a[sortKey], bv = b[sortKey];
+        if (sortKey === 'ip') {
+            // IP 按数值排
+            av = ip2long(av || ''); bv = ip2long(bv || '');
+        }
+        if (typeof av === 'string') { av = av.toLowerCase(); bv = (bv||'').toLowerCase(); }
+        if (av < bv) return -1 * sortDir;
+        if (av > bv) return  1 * sortDir;
+        return 0;
+    });
+    return filtered;
+}
+
+function ip2long(ip) {
+    var parts = (ip||'').split('.');
+    if (parts.length !== 4) return 0;
+    return ((parseInt(parts[0])<<24)>>>0) + (parseInt(parts[1])<<16) + (parseInt(parts[2])<<8) + parseInt(parts[3]);
+}
+
+function renderAccessTable() {
+    var filtered = getFilteredSorted();
+    $('#access-total').text(filtered.length);
+
+    var totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+    if (currentPage > totalPages) currentPage = totalPages;
+    if (currentPage < 1) currentPage = 1;
+
+    var start = (currentPage - 1) * PAGE_SIZE;
+    var pageData = filtered.slice(start, start + PAGE_SIZE);
+
+    var tbody = $('#access-tbody');
+    if (pageData.length === 0) {
+        tbody.html('<tr><td colspan="12" class="stat-empty">没有匹配的记录</td></tr>');
+    } else {
+        var html = '';
+        for (var i = 0; i < pageData.length; i++) {
+            var d = pageData[i];
+            var blocked = d.blockedCount && d.blockedCount > 0;
+            html += '<tr class="' + (blocked ? 'row-blocked' : '') + '">'
+                 +  '<td>' + escapeHtml(d.ip) + '</td>'
+                 +  '<td style="font-size:12px; color:#555;">' + (d.region ? escapeHtml(d.region) : '<span style="color:#ccc;">-</span>') + '</td>'
+                 +  '<td>' + d.port + '</td>'
+                 +  '<td style="font-size:12px; color:#1677ff; font-weight:500;">' + (d.clientName ? escapeHtml(d.clientName) : '<span style="color:#ccc;">-</span>') + '</td>'
+                 +  '<td style="font-size:12px; color:#333; font-weight:500;">' + (d.mappingName ? escapeHtml(d.mappingName) : '<span style="color:#ccc;">-</span>') + '</td>'
+                 +  '<td style="font-size:12px; color:#666;">' + (d.lan ? escapeHtml(d.lan) : '<span style="color:#ccc;">-</span>') + '</td>'
+                 +  '<td>' + d.accessCount + '</td>'
+                 +  '<td>';
+            if (blocked) {
+                html += '<span class="layui-badge layui-bg-red">' + d.blockedCount + '</span>';
+            } else {
+                html += '<span style="color:#bbb;">0</span>';
+            }
+            html +=  '</td>'
+                 +  '<td>' + bytesToSize(d.readBytes) + '</td>'
+                 +  '<td>' + bytesToSize(d.wroteBytes) + '</td>'
+                 +  '<td style="font-size:12px;">' + formatTime(d.firstTime) + '</td>'
+                 +  '<td style="font-size:12px;">' + formatTime(d.lastTime)
+                 +     '<span class="rel-time">' + relTime(d.lastTime) + '</span>'
+                 +  '</td>'
+                 +  '</tr>';
+        }
+        tbody.html(html);
+    }
+
+    // 渲染分页控件
+    $('#pager-info').text('第 ' + currentPage + ' / ' + totalPages + ' 页');
+    $('#pager-prev').prop('disabled', currentPage <= 1);
+    $('#pager-next').prop('disabled', currentPage >= totalPages);
+
+    // 页码按钮（最多显示 7 个页码窗口）
+    var numsHtml = '';
+    var winStart = Math.max(1, currentPage - 3);
+    var winEnd = Math.min(totalPages, winStart + 6);
+    winStart = Math.max(1, winEnd - 6);
+    for (var p = winStart; p <= winEnd; p++) {
+        numsHtml += '<button class="' + (p === currentPage ? 'cur' : '') + '" data-page="' + p + '">' + p + '</button>';
+    }
+    $('#pager-nums').html(numsHtml);
+    $('#pager-nums button').click(function(){
+        currentPage = parseInt($(this).attr('data-page'), 10);
+        renderAccessTable();
+    });
+
+    // 更新列头箭头
+    $('#access-table th.sortable').each(function(){
+        var key = $(this).attr('data-sort');
+        $(this).removeClass('asc').removeClass('desc');
+        if (key === sortKey) {
+            $(this).addClass(sortDir === 1 ? 'asc' : 'desc');
+        }
+    });
+}
+
+// 列头点击排序（访问记录表）
+$('#access-table th.sortable').click(function(){
+    var key = $(this).attr('data-sort');
+    if (sortKey === key) {
+        sortDir = -sortDir;
+    } else {
+        sortKey = key;
+        sortDir = -1;
+    }
+    currentPage = 1;
+    renderAccessTable();
+});
+
+// 端口下拉：从数据里提取所有端口去重
+function refreshPortFilterOptions() {
+    var ports = {};
+    for (var i = 0; i < lastAccessData.length; i++) {
+        ports[lastAccessData[i].port] = true;
+    }
+    var current = $('#filter-port').val() || '';
+    var html = '<option value="">全部端口</option>';
+    var arr = Object.keys(ports).sort(function(a,b){ return parseInt(a,10) - parseInt(b,10); });
+    for (var i = 0; i < arr.length; i++) {
+        html += '<option value="' + arr[i] + '"' + (arr[i] === current ? ' selected' : '') + '>' + arr[i] + '</option>';
+    }
+    $('#filter-port').html(html);
+}
+
+// 后端地址下拉：从数据里提取所有不同 lan 去重
+function refreshLanFilterOptions() {
+    var lans = {};
+    for (var i = 0; i < lastAccessData.length; i++) {
+        var lan = lastAccessData[i].lan || '-';
+        lans[lan] = true;
+    }
+    var current = $('#filter-lan').val() || '';
+    var html = '<option value="">全部后端</option>';
+    var arr = Object.keys(lans).sort();
+    for (var i = 0; i < arr.length; i++) {
+        var v = arr[i] || '-';
+        html += '<option value="' + v + '"' + (v === current ? ' selected' : '') + '>' + v + '</option>';
+    }
+    $('#filter-lan').html(html);
+}
+
+// 客户端下拉：从数据里提取所有不同 clientName 去重
+function refreshClientFilterOptions() {
+    var clients = {};
+    for (var i = 0; i < lastAccessData.length; i++) {
+        var c = lastAccessData[i].clientName || '-';
+        clients[c] = true;
+    }
+    var current = $('#filter-client').val() || '';
+    var html = '<option value="">全部客户端</option>';
+    var arr = Object.keys(clients).sort();
+    for (var i = 0; i < arr.length; i++) {
+        var v = arr[i] || '-';
+        html += '<option value="' + escapeHtml(v) + '"' + (v === current ? ' selected' : '') + '>' + escapeHtml(v) + '</option>';
+    }
+    $('#filter-client').html(html);
+}
+
+// ============ 汇总 KPI ============
+function renderKpi(portData, accessData) {
+    var totalIn = 0, totalOut = 0, totalConn = 0, activePort = 0;
+    for (var i = 0; i < portData.length; i++) {
+        totalIn  += portData[i].readBytes;
+        totalOut += portData[i].wroteBytes;
+        totalConn += portData[i].channels;
+        if (portData[i].channels > 0) activePort++;
+    }
+    var totalAccess = 0, totalBlocked = 0;
+    for (var j = 0; j < accessData.length; j++) {
+        totalAccess  += accessData[j].accessCount;
+        totalBlocked += accessData[j].blockedCount;
+    }
+    $('#kpi-in').text(bytesToSize(totalIn));
+    $('#kpi-out').text(bytesToSize(totalOut));
+    $('#kpi-conn').text(totalConn);
+    $('#kpi-block').html('<span style="color:#ff5722;">' + totalBlocked + '</span>'
+                       + '<span style="color:#bbb; font-size:16px; font-weight:400;"> / ' + totalAccess + '</span>');
+    $('#kpi-port').text(activePort + ' / ' + portData.length);
+}
+
+// ============ 拉数据 ============
+var lastPortData = [];
+function refreshAll() {
+    // 两个接口并行请求，都回来后再渲染端口表（展开明细需要访问记录数据）
+    var portDone = false, accessDone = false;
+    function tryRender() {
+        if (portDone && accessDone) {
+            renderPortTable(lastPortData);
+            refreshPortFilterOptions();
+            refreshLanFilterOptions();
+            refreshClientFilterOptions();
+            renderAccessTable();
+            renderKpi(lastPortData, lastAccessData);
+            $('#last-update').text('最后刷新：' + formatTime(Date.now()));
+        }
+    }
+    api_invoke("/metrics/get", {}, function(res) {
+        lastPortData = res.data || [];
+        portDone = true;
+        tryRender();
+    });
+    api_invoke("/metrics/access", {}, function(res2) {
+        lastAccessData = res2.data || [];
+        accessDone = true;
+        tryRender();
+    });
+}
+
+// ============ 自动刷新 ============
+var autoTimer = null;
+$('#btn-auto-refresh').click(function(){
+    if (autoTimer) {
+        clearInterval(autoTimer);
+        autoTimer = null;
+        $(this).html('<i class="layui-icon layui-icon-time"></i> 自动刷新：关');
+    } else {
+        autoTimer = setInterval(refreshAll, 5000);
+        $(this).html('<i class="layui-icon layui-icon-time"></i> 自动刷新：开(5s)');
+    }
+});
+$('#btn-refresh').click(refreshAll);
+$('#btn-reset-ports').click(function(){
+    layer.confirm('确定清空端口流量统计？累计流量和消息数将归零，当前连接数不受影响。', {
+        title: '确认清空', btn: ['确定清空', '取消']
+    }, function(idx){
+        layer.close(idx);
+        api_invoke('/metrics/reset/ports', {}, function(res){
+            if (res.code == 20000) { layer.msg('已清空', {icon:1}); refreshAll(); }
+            else layer.alert(res.message || '清空失败');
+        });
+    });
+});
+$('#btn-reset-access').click(function(){
+    layer.confirm('确定清空所有访问来源记录？此操作不可恢复。', {
+        title: '确认清空', btn: ['确定清空', '取消']
+    }, function(idx){
+        layer.close(idx);
+        api_invoke('/metrics/reset/access', {}, function(res){
+            if (res.code == 20000) { layer.msg('已清空', {icon:1}); refreshAll(); }
+            else layer.alert(res.message || '清空失败');
+        });
+    });
+});
+$('#btn-refresh-access').click(function(){ refreshAll(); });
+$('#only-active').change(function(){ renderPortTable(lastPortData); });
+
+// 端口表头点击排序
+$('#port-table th.sortable').click(function(){
+    var key = $(this).attr('data-sort');
+    if (portSortKey === key) {
+        portSortAsc = !portSortAsc;
+    } else {
+        portSortKey = key;
+        portSortAsc = false;
+    }
+    updateSortArrows();
+    renderPortTable(lastPortData);
+});
+
+// Tab 切换
+$('.stat-tab').click(function(){
+    $('.stat-tab').removeClass('active');
+    $(this).addClass('active');
+    var tab = $(this).attr('data-tab');
+    localStorage.setItem("lanproxy_stat_tab", tab);
+    if (tab === 'port') {
+        $('#port-section').show();
+        $('#access-section').hide();
+    } else {
+        $('#port-section').hide();
+        $('#access-section').show();
+    }
+});
+
+// 恢复上次 tab
+(function(){
+    var savedTab = localStorage.getItem("lanproxy_stat_tab") || 'port';
+    $('.stat-tab').removeClass('active');
+    $('.stat-tab[data-tab="' + savedTab + '"]').addClass('active');
+    if (savedTab === 'port') {
+        $('#port-section').show();
+        $('#access-section').hide();
+    } else {
+        $('#port-section').hide();
+        $('#access-section').show();
+    }
+})();
+$('#pager-prev').click(function(){ if (currentPage > 1) { currentPage--; renderAccessTable(); } });
+$('#pager-next').click(function(){ currentPage++; renderAccessTable(); });
+$('#page-size').change(function(){ PAGE_SIZE = parseInt($(this).val(), 10); currentPage = 1; renderAccessTable(); });
+$('#search-ip').on('input', function(){ currentPage = 1; renderAccessTable(); });
+$('#only-blocked').change(function(){ currentPage = 1; renderAccessTable(); });
+$('#filter-port').change(function(){ currentPage = 1; renderAccessTable(); });
+$('#filter-lan').change(function(){ currentPage = 1; renderAccessTable(); });
+$('#filter-client').change(function(){ currentPage = 1; renderAccessTable(); });
+$('#time-from').change(function(){ currentPage = 1; renderAccessTable(); });
+$('#time-to').change(function(){ currentPage = 1; renderAccessTable(); });
+
+// 快捷时间范围按钮
+function toLocalInput(d) {
+    function pad(n){ return n < 10 ? '0'+n : n; }
+    return d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate())
+         + 'T'+pad(d.getHours())+':'+pad(d.getMinutes());
+}
+$('.time-quick').click(function(){
+    var days = parseInt($(this).attr('data-days'), 10);
+    if (days === -1) {
+        // 全部：清空时间选择
+        $('#time-from').val('');
+        $('#time-to').val('');
+    } else {
+        var now = new Date();
+        var from = new Date();
+        if (days === 0) {
+            from.setHours(0,0,0,0);
+        } else {
+            from.setTime(now.getTime() - days * 24 * 3600 * 1000);
+        }
+        $('#time-from').val(toLocalInput(from));
+        $('#time-to').val(toLocalInput(now));
+    }
+    currentPage = 1;
+    renderAccessTable();
+});
+
+// 首次加载
+refreshAll();
+</script>

@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport"
+	content="width=device-width, initial-scale=1, maximum-scale=1">
+<title></title>
+<link rel="stylesheet" href="/lanproxy-config/layui/css/layui.css">
+<style type="text/css">
+/* ============ 现代柔和主题 ============ */
+:root {
+    --primary: #1677ff;
+    --bg: #e6e8ec;
+    --card: #fafbfc;
+    --border: #dcdfe4;
+    --text: #1f2329;
+    --text-sub: #646a73;
+}
+* { box-sizing: border-box; }
+body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+
+/* 顶栏 */
+.layui-header {
+    background: var(--card) !important;
+    box-shadow: 0 1px 3px rgba(0,21,41,.06);
+    z-index: 1001;
+}
+.layui-logo {
+    background: #ffffff !important;
+    color: var(--text) !important;
+    font-size: 16px; font-weight: 600; letter-spacing: .5px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    border-right: 1px solid #e4e7ed;
+    width: 220px !important;
+}
+.layui-logo::before {
+    content: ''; display: inline-block;
+    width: 8px; height: 8px; border-radius: 50%;
+    background: var(--primary); margin-right: 8px;
+    vertical-align: middle;
+}
+
+/* 顶栏右侧 */
+.layui-header .layui-nav { background: var(--card) !important; }
+.layui-header .layui-nav .layui-nav-item a { color: var(--text-sub) !important; }
+.layui-header .layui-nav .layui-nav-item a:hover { color: var(--primary) !important; }
+
+/* 侧边栏 */
+.layui-side.layui-bg-black {
+    background: #ffffff !important;
+    border-right: 1px solid #e4e7ed;
+    box-shadow: 2px 0 8px rgba(0,0,0,.04);
+    width: 220px !important;
+}
+.layui-side .layui-side-scroll { width: 220px !important; }
+.layui-side .layui-nav {
+    background: #ffffff !important; padding: 12px 8px;
+}
+.layui-side .layui-nav .layui-nav-item > a {
+    color: #333 !important;
+    font-size: 14px; font-weight: 500; padding-left: 16px !important;
+    height: 44px !important; line-height: 44px !important;
+    border-radius: 6px; margin: 2px 0;
+}
+.layui-side .layui-nav .layui-nav-item > a:hover {
+    background: #f0f2f5 !important; color: #000 !important;
+}
+.layui-side .layui-nav .layui-nav-itemed > a,
+.layui-side .layui-nav .layui-this > a {
+    background: #d6e4ff !important; color: #0958d9 !important; font-weight: 600 !important;
+}
+.layui-side .layui-nav .layui-nav-itemed > a cite,
+.layui-side .layui-nav .layui-nav-itemed > a i,
+.layui-side .layui-nav .layui-this > a cite,
+.layui-side .layui-nav .layui-this > a i { color: #0958d9 !important; }
+.layui-side .layui-nav .layui-nav-child {
+    background: #f7f9fc !important;
+    border-radius: 6px; margin: 4px 8px; padding: 4px 0;
+}
+.layui-side .layui-nav .layui-nav-child dd a {
+    color: #555 !important;
+    padding-left: 28px !important;
+    height: 38px !important; line-height: 38px !important;
+    font-size: 13px; font-weight: 500;
+    border-radius: 4px;
+}
+.layui-side .layui-nav .layui-nav-child dd a:hover {
+    color: #1677ff !important; background: #e8f1ff;
+}
+.layui-side .layui-nav .layui-nav-child dd.layui-this a {
+    color: #1677ff !important; font-weight: 600 !important; background: #e8f1ff !important;
+}
+.layui-side .layui-nav-bar { display: none !important; }
+
+/* 主内容 */
+.layui-body { background: #eef1f5; left: 220px !important; }
+.layui-body > div { padding: 20px; }
+.layui-footer {
+    background: var(--card); color: #aaa; border-top: 1px solid var(--border);
+    text-align: center; font-size: 12px;
+}
+
+/* tab 标题 */
+.layui-tab-title.site-demo-title {
+    background: var(--card); border-radius: 8px 8px 0 0;
+    padding: 0 20px !important; border-bottom: 1px solid var(--border);
+    margin: 0 0 12px 0 !important; height: 50px;
+}
+.layui-tab-title.site-demo-title li {
+    font-size: 15px; font-weight: 600; color: var(--text);
+    border: none !important; padding: 0 !important; line-height: 50px !important;
+}
+.layui-tab-title.site-demo-title li.layui-this { color: var(--primary) !important; }
+.layui-tab-title.site-demo-title li.layui-this:after { border: none !important; }
+
+/* 内容卡片 */
+.main-content, .access-content {
+    background: #ffffff; border-radius: 8px; padding: 20px;
+    box-shadow: 0 2px 8px rgba(0,0,0,.06);
+}
+
+/* 表格 */
+.layui-table {
+    background: #ffffff; border-radius: 8px; overflow: hidden;
+    box-shadow: 0 2px 8px rgba(0,0,0,.06);
+    margin: 0; border: none;
+}
+.layui-table thead tr { background: #fafbfc; }
+.layui-table thead th {
+    font-weight: 600; color: #1f2329;
+    border-bottom: 1px solid var(--border);
+    padding: 12px 15px;
+}
+.layui-table tbody td { padding: 12px 15px; border-bottom: 1px solid var(--border); color: #333; }
+.layui-table tbody tr { transition: all .15s; }
+.layui-table tbody tr:hover { background: #f5f9ff !important; }
+
+/* 按钮 */
+.layui-btn { border-radius: 4px !important; background: var(--primary) !important; }
+.layui-btn-primary { background: var(--card) !important; color: var(--text-sub) !important; border: 1px solid #dcdfe6 !important; }
+.layui-btn-primary:hover { color: var(--primary) !important; border-color: var(--primary) !important; }
+.layui-btn-danger { background: #ff4d4f !important; }
+.layui-btn-mini { height: 26px; line-height: 26px; padding: 0 10px; font-size: 12px; }
+
+/* 表单 */
+.layui-input, .layui-textarea, .layui-select {
+    border-radius: 4px !important; border-color: #dcdfe6 !important;
+    height: 36px !important;
+}
+.layui-input:focus, .layui-textarea:focus { border-color: var(--primary) !important; }
+.layui-form-label { color: var(--text); font-weight: 500; padding: 9px 0; }
+
+/* badge */
+.layui-badge { border-radius: 10px; padding: 0 8px; font-weight: 500; }
+
+/* 通用卡片 */
+.card {
+    background: var(--card); border-radius: 8px; padding: 20px;
+    box-shadow: 0 1px 3px rgba(0,0,0,.05); margin-bottom: 16px;
+}
+</style>
+</head>
+<body>
+	<div class="layui-layout layui-layout-admin">
+		<div class="layui-header">
+			<div class="layui-logo">LanProxy</div>
+			<ul class="layui-nav layui-layout-right">
+				<li class="layui-nav-item"><a href="javascript:;"
+					class="logout"></a></li>
+			</ul>
+		</div>
+
+		<div class="layui-side layui-bg-black">
+			<div class="layui-side-scroll"></div>
+		</div>
+
+		<div class="layui-body"></div>
+
+		<div class="layui-footer"></div>
+	</div>
+	<script src="/lanproxy-config/layui/layui.js"></script>
+	<script src="/jquery/jquery-3.1.1.min.js"></script>
+	<script src="/jquery/jquery.i18n.properties.min.js" type="text/javascript"></script>
+	<script src="/template/template.js"></script>
+	<script>
+	// 登录校验：没有 token 直接跳登录页
+	(function(){
+		var m = document.cookie.match(/(?:^|;\s*)token=([^;]+)/);
+		if (!m || !m[1]) {
+			window.location.replace("/");
+		}
+	})();
+	</script>
+	<script>
+        window.clientList = [];
+
+        function api_invoke(uri, params, callback) {
+            var index = layer.load(1, {
+                shade : [ 0.1, '#fff' ]
+            });
+            $.ajax({
+                url : uri,
+                data : JSON.stringify(params),
+                type : 'POST',
+                cache : false,
+                dataType : 'json',
+                contentType : "application/json; charset=utf-8",
+                success : function(data) {
+                    layer.close(index);
+                    callback(data);
+                },
+                error : function(XMLHttpRequest, textStatus, errorThrown) {
+                    layer.close(index);
+                    if ("undefined" == typeof (XMLHttpRequest.responseJSON)) {
+                        layer.alert("System error, please try again later.");
+                        return;
+                    }
+
+                    if (40100 == XMLHttpRequest.responseJSON.code) {
+                        location.href = "/";
+                    } else {
+                        layer.alert(XMLHttpRequest.responseJSON.message);
+                        api_invoke("/config/detail", {}, function(data) {
+                            clientList = data.data;
+                        });
+                    }
+                }
+            });
+        }
+
+        function load_page(pageUrl) {
+            localStorage.setItem("lanproxy_current_page", pageUrl);
+            if (typeof window.clientIndex !== 'undefined') {
+                localStorage.setItem("lanproxy_client_index", String(window.clientIndex));
+            }
+            $(".layui-body").load(pageUrl);
+        }
+
+        function check_lan(ip) {
+            var re = /^(\d{1,2}|1\d\d|2[0-4]\d|25[0-5])\.(\d{1,2}|1\d\d|2[0-4]\d|25[0-5])\.(\d{1,2}|1\d\d|2[0-4]\d|25[0-5])\.(\d{1,2}|1\d\d|2[0-4]\d|25[0-5]):([0-9]|[1-9]\d{1,3}|[1-5]\d{4}|6[0-5]{2}[0-3][0-5])$/
+            return re.test(ip);
+        }
+
+        function check_port(port) {
+            if (port > 65535) {
+                return false;
+            }
+            var re = /^[1-9]+[0-9]*]*$/
+            return re.test(port);
+        }
+
+        $(function() {
+            if (window.history && window.history.pushState) {
+                $(window).on('popstate', function() {
+                    window.history.pushState('forward', null, '#');
+                    window.history.forward(1);
+                });
+            }
+            if ('pushState' in history) {
+                window.history.pushState('forward', null, '#');
+                window.history.forward(1);
+            } else {
+                History.pushState('forward', null, '?state=2');
+                window.history.forward(1);
+            }
+            window.onhashchange = function() {
+                History.pushState('forward', null, '?state=1');
+            }
+
+            $(".logout").click(function() {
+                api_invoke("/logout", {}, function(data) {
+                    // 清除本地 token cookie
+                    document.cookie = "token=;path=/;expires=Thu, 01 Jan 1970 00:00:00 GMT";
+                    localStorage.removeItem("lanproxy_current_page");
+                    localStorage.removeItem("lanproxy_client_index");
+                    location.href = "/";
+                })
+            });
+
+        });
+        function update_menu(onReady) {
+            api_invoke("/config/detail", {}, function(data) {
+                if (data.code == 20000) {
+                    clientList = data.data;
+                    var html = template($("#menu-tpl").html(), {
+                        list : clientList
+                    });
+                    $(".layui-side-scroll").html(html);
+                    layui.use('element', function() {
+                        var element = layui.element;
+                    });
+                    $(".client-list").html($.i18n.prop('menu.client.list'));
+                    $(".client-list-sub").html($.i18n.prop('menu.client.list'));
+                    $(".client-add").html($.i18n.prop('menu.client.add'));
+                    $(".client-config").html($.i18n.prop('menu.client.config'));
+                    $(".statistics").html($.i18n.prop('menu.client.statistics'));
+                    $(".menu-item").click(function() {
+                        window.clientIndex = $(this).attr("data-index");
+                        localStorage.setItem("lanproxy_client_index", String(window.clientIndex));
+                        load_page("html/lan/list.html");
+                    });
+                    if (onReady) onReady();
+                } else {
+                    alert(data.message);
+                }
+            });
+        }
+        
+
+        var i18nLanguage = "en";
+        var webLanguage = [ 'zh-CN', 'en' ];
+
+        function initWebLanguage() {
+            var navLanguage = navigator.language;
+            if (navLanguage) {
+                var charSize = $.inArray(navLanguage, webLanguage);
+                if (charSize > -1) {
+                    i18nLanguage = navLanguage;
+                }
+            }
+        }
+
+        initWebLanguage();
+
+        jQuery.i18n.properties({
+            name : 'lang', //资源文件名称
+            path : '/i18n/', //资源文件路径
+            mode : 'map', //用Map的方式使用资源文件中的值
+            language : i18nLanguage,
+            encoding: 'UTF-8',
+            callback : function() {//加载成功后设置显示内容
+                $('title').html($.i18n.prop('title'));
+                $(".layui-footer").html($.i18n.prop('title'));
+                $(".logout").html($.i18n.prop('logout'));
+            }
+        });
+
+        // 初始化不依赖 i18n，直接启动
+        layui.use('layer', function() {
+            window.layer = layui.layer;
+            update_menu(function(){
+                var saved = localStorage.getItem("lanproxy_current_page");
+                var savedIdx = localStorage.getItem("lanproxy_client_index");
+                if (savedIdx !== null) {
+                    window.clientIndex = parseInt(savedIdx, 10);
+                }
+                load_page(saved || "html/client/list.html");
+            });
+        });
+    </script>
+	<script id="menu-tpl" type="text/html">
+    <ul class="layui-nav layui-nav-tree">
+        <li class="layui-nav-item layui-nav-itemed"><a class="client-list"
+            href="javascript:;"></a>
+            <dl class="layui-nav-child">
+                <dd class="layui-this">
+                    <a href="javascript:load_page('html/client/list.html');" class="client-list-sub"></a>
+                </dd>
+                <dd>
+                    <a href="javascript:load_page('html/client/add.html');" class="client-add"></a>
+                </dd>
+            </dl>
+        </li>
+        <li class="layui-nav-item layui-nav-itemed">
+            <a class="client-config" href="javascript:;"></a>
+            <dl class="layui-nav-child">
+            <%for(var i = 0; i < list.length; i++) {%>
+                <dd>
+                    <a href="javascript:;" class="menu-item" data-index="<%:=i%>"><%:=list[i].name%></a>
+                </dd>
+            <%}%>
+            </dl>
+        </li>
+        <li class="layui-nav-item layui-nav-itemed"><a class="statistics"
+            href="javascript:load_page('html/statistics/list.html');"></a>
+        </li>
+    </ul>
+	</script>
+</body>
+</html>

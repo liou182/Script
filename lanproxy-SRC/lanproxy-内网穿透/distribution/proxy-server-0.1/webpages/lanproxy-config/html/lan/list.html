@@ -1,0 +1,118 @@
+<div class="layui-tab layui-tab-brief">
+	<ul class="layui-tab-title site-demo-title">
+		<li class="layui-this tab-title"></li>
+	</ul>
+	<div class="main-content"></div>
+	<div class="layui-input-block" style="float: left; margin-left: 15px;">
+		<button class="layui-btn mapping-add"></button>
+	</div>
+</div>
+<script id="mapping-tpl" type="text/html">
+<table class="layui-table" lay-skin="line">
+    <thead>
+        <tr>
+            <th class="i18n-lan-name sortable" data-sort="name" style="cursor:pointer;"></th>
+            <th class="i18n-lan-inetport sortable" data-sort="inetPort" style="cursor:pointer;"></th>
+            <th class="i18n-lan-ip"></th>
+            <th class="i18n-lan-options"></th>
+        </tr>
+    </thead>
+    <tbody>
+    <%for(var i = 0; i < data.length; i++) {%>
+        <tr>
+            <td><%:=data[i].name%></td>
+            <td><%:=data[i].inetPort%></td>
+            <td><%:=data[i].lan%></td>
+            <td>
+              <a data-index="<%:=i%>" class="layui-btn layui-btn-mini mapping-edit"></a>
+              <a data-index="<%:=i%>" class="layui-btn layui-btn-danger layui-btn-mini mapping-delete"></a>
+            </td>
+        </tr>
+    <%}%>
+    </tbody>
+</table>
+</script>
+<script>
+    $(".tab-title").html(clientList[clientIndex].name + " - " + $.i18n.prop('lan.proxyconfig'));
+    $(".mapping-add").html($.i18n.prop('lan.addnewconfig'));
+
+    var sortKey = 'inetPort', sortAsc = true;  // 默认按公网端口升序
+    function renderTable() {
+        var mappings = clientList[clientIndex].proxyMappings || [];
+        var indexed = mappings.map(function(m, idx){ return { m: m, origIdx: idx }; });
+        if (sortKey) {
+            indexed.sort(function(a, b) {
+                var va = a.m[sortKey] || '', vb = b.m[sortKey] || '';
+                if (typeof va === 'number' && typeof vb === 'number') {
+                    return sortAsc ? va - vb : vb - va;
+                }
+                va = String(va).toLowerCase();
+                vb = String(vb).toLowerCase();
+                if (va < vb) return sortAsc ? -1 : 1;
+                if (va > vb) return sortAsc ? 1 : -1;
+                return 0;
+            });
+        }
+        var html = template($("#mapping-tpl").html(), {
+            data: indexed.map(function(x){ return x.m; })
+        });
+        $(".main-content").html(html);
+        // 把 data-index 改成原始数组索引（分别处理 edit 和 delete）
+        $(".mapping-edit").each(function(i){
+            $(this).attr('data-index', indexed[i].origIdx);
+        });
+        $(".mapping-delete").each(function(i){
+            $(this).attr('data-index', indexed[i].origIdx);
+        });
+        $(".i18n-lan-name").html($.i18n.prop('lan.name'));
+        $(".i18n-lan-inetport").html($.i18n.prop('lan.inetport'));
+        $(".i18n-lan-ip").html($.i18n.prop('lan.ip'));
+        $(".i18n-lan-options").html($.i18n.prop('public.options'));
+        $(".mapping-edit").html($.i18n.prop('public.edit'));
+        $(".mapping-delete").html($.i18n.prop('public.delete'));
+        $('.sortable').each(function(){
+            if ($(this).attr('data-sort') === sortKey) {
+                $(this).css('color', '#1677ff').append(sortAsc ? ' ↑' : ' ↓');
+            }
+        });
+        bindEvents();
+    }
+
+    function bindEvents() {
+        $(".mapping-edit").click(function() {
+            window.mappingIndex = $(this).attr("data-index");
+            load_page("html/lan/edit.html");
+        });
+        $(".mapping-delete").click(function() {
+            var mappingIndex = $(this).attr("data-index");
+            layer.confirm($.i18n.prop('public.confirm.delete'), {
+                title: $.i18n.prop('public.tips'),
+                btn : [ $.i18n.prop('public.ok'), $.i18n.prop('public.cancel') ]
+            }, function(i) {
+                layer.close(i);
+                clientList[clientIndex].proxyMappings.splice(mappingIndex, 1);
+                api_invoke("/config/update", clientList, function(data) {
+                    if (data.code != 20000) {
+                        layer.alert(data.message);
+                    } else {
+                        load_page("html/lan/list.html");
+                    }
+                })
+            });
+        });
+        $(".sortable").click(function(){
+            var key = $(this).attr('data-sort');
+            if (sortKey === key) { sortAsc = !sortAsc; }
+            else { sortKey = key; sortAsc = false; }
+            renderTable();
+        });
+    }
+
+    renderTable();
+    $(".back").click(function() {
+        load_page("html/client/list.html");
+    });
+    $(".mapping-add").click(function() {
+        load_page("html/lan/add.html");
+    });
+</script>
