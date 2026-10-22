@@ -1,0 +1,14 @@
+{
+  "_comment": "复制本文件为 config.json 后填写；mail_enabled 填 false 则只写本地日志，不影响签到。",
+
+  "mail_enabled": true,
+  "_mail_comment": "QQ 邮箱邮件推送开关：填 true 启用。mail_pass 必须填 QQ 邮箱的「SMTP 授权码」（不是 QQ 登录密码），在 QQ 邮箱网页版：设置→账号→开启 SMTP 服务时获取。",
+
+  "mail_smtp": "smtp.qq.com",
+  "mail_port": 465,
+  "_mail_port_comment": "465 = SSL 直连（推荐）；填 587 时脚本会自动 STARTTLS 升级。",
+
+  "mail_user": "252092091@qq.com",
+  "mail_pass": "sxjqysmoyhmzbiac",
+  "mail_to": "wq5209@dingtalk.com"
+}
