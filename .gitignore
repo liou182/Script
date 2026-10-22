@@ -5,3 +5,7 @@ logs/
 # Java / Maven 编译产物
 target/
 *.class
+
+# Python 缓存
+__pycache__/
+*.pyc
