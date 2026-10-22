@@ -10,9 +10,13 @@ import (
     "runtime"
     "strconv"
     "strings"
+    "sync"
     "syscall"
     "time"
 )
+
+// pageSize 内存触碰页大小（字节），用于确保物理映射与写入压力。
+const pageSize = 4096
 
 type config struct {
     cpuWorkers  int    // CPU并发goroutine数量
@@ -102,28 +106,29 @@ func parseFlags() config {
         cfg.cpuWorkers = 0
     }
 
-    // 将最终路径赋值（便于后续打印）
-    cfg.configPath = cfgPath
     return cfg
 }
 
-// 预扫描命令行，获取配置文件路径
+// 预扫描命令行，获取配置文件路径。
+// 与 flag 包行为一致：重复出现时取最后一个；支持单/双横线（-F/--F/-config/--config）。
 func preScanConfigPath(args []string) string {
+    path := ""
     for i := 0; i < len(args); i++ {
         a := args[i]
-        if a == "-F" || a == "-config" {
+        switch {
+        case a == "-F" || a == "--F" || a == "-config" || a == "--config":
             if i+1 < len(args) {
-                return args[i+1]
+                path = args[i+1]
             }
-        }
-        if strings.HasPrefix(a, "-F=") {
-            return strings.TrimPrefix(a, "-F=")
-        }
-        if strings.HasPrefix(a, "-config=") {
-            return strings.TrimPrefix(a, "-config=")
+        case strings.HasPrefix(a, "-F=") || strings.HasPrefix(a, "--F="):
+            path = strings.TrimPrefix(a, "--F=")
+            path = strings.TrimPrefix(path, "-F=")
+        case strings.HasPrefix(a, "-config=") || strings.HasPrefix(a, "--config="):
+            path = strings.TrimPrefix(a, "--config=")
+            path = strings.TrimPrefix(path, "-config=")
         }
     }
-    return ""
+    return path
 }
 
 // 加载 key=value 配置文件，支持注释(#或;)与空行。
@@ -170,85 +175,65 @@ func stripInlineComments(s string) string {
 }
 
 func applyConfigKV(cfg *config, key, val string) error {
-    switch strings.ToLower(key) {
-    case "cpu-workers":
-        if strings.TrimSpace(val) == "" {
-            return nil
+    key = strings.ToLower(key)
+    val = strings.TrimSpace(val)
+    if val == "" {
+        // 空值：duration 表示"不设时长直到信号退出"，其余键忽略（保持当前值）
+        if key == "duration" {
+            cfg.duration = 0
         }
+        return nil
+    }
+    switch key {
+    case "cpu-workers":
         v, err := strconv.Atoi(val)
         if err != nil {
             return fmt.Errorf("cpu-workers需为整数: %v", err)
         }
         cfg.cpuWorkers = v
     case "cpu-load":
-        if strings.TrimSpace(val) == "" {
-            return nil
-        }
         v, err := strconv.Atoi(val)
         if err != nil {
             return fmt.Errorf("cpu-load需为整数: %v", err)
         }
         cfg.cpuLoad = v
     case "gomaxprocs":
-        if strings.TrimSpace(val) == "" {
-            return nil
-        }
         v, err := strconv.Atoi(val)
         if err != nil {
             return fmt.Errorf("gomaxprocs需为整数: %v", err)
         }
         cfg.gomaxprocs = v
     case "mem":
-        if strings.TrimSpace(val) == "" {
-            return nil
-        }
         v, err := strconv.Atoi(val)
         if err != nil {
             return fmt.Errorf("mem需为整数(MB): %v", err)
         }
         cfg.memMB = v
     case "mem-chunk":
-        if strings.TrimSpace(val) == "" {
-            return nil
-        }
         v, err := strconv.Atoi(val)
         if err != nil {
             return fmt.Errorf("mem-chunk需为整数(MB): %v", err)
         }
         cfg.memChunkMB = v
     case "mem-rate":
-        if strings.TrimSpace(val) == "" {
-            return nil
-        }
         v, err := strconv.ParseFloat(val, 64)
         if err != nil {
             return fmt.Errorf("mem-rate需为小数(MB/s): %v", err)
         }
         cfg.memRateMB = v
     case "mem-churn":
-        if strings.TrimSpace(val) == "" {
-            return nil
-        }
         b, err := parseBool(val)
         if err != nil {
             return fmt.Errorf("mem-churn需为布尔: %v", err)
         }
         cfg.churn = b
     case "mem-lock":
-        if strings.TrimSpace(val) == "" {
-            return nil
-        }
         b, err := parseBool(val)
         if err != nil {
             return fmt.Errorf("mem-lock需为布尔: %v", err)
         }
         cfg.memLock = b
     case "duration":
-        // 空值表示不设置时长（直到收到信号退出）
-        if strings.TrimSpace(val) == "" {
-            cfg.duration = 0
-            return nil
-        }
         d, err := time.ParseDuration(val)
         if err != nil {
             return fmt.Errorf("duration格式错误: %v", err)
@@ -290,14 +275,12 @@ func main() {
     }
     runtime.GOMAXPROCS(gomax)
 
-    // 在Linux上尝试设置最低优先级（SCHED_IDLE与nice=19）
-    if err := setLowestPriority(); err != nil {
-        if runtime.GOOS == "linux" {
+    // 在Linux上尝试设置最低优先级（nice=19）
+    if runtime.GOOS == "linux" {
+        if err := setLowestPriority(); err != nil {
             fmt.Printf("设置Linux最低优先级失败: %v\n", err)
-        }
-    } else {
-        if runtime.GOOS == "linux" {
-            fmt.Println("已尝试设置最低优先级：SCHED_IDLE与nice=19")
+        } else {
+            fmt.Println("已尝试设置最低优先级：nice=19")
         }
     }
 
@@ -315,11 +298,18 @@ func main() {
         signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
     }
 
+    // stop 只关闭一次：duration 定时器与信号 goroutine 都可能触发退出，
+    // 直接 close(stop) 会在两者先后到达时触发 panic: close of closed channel。
+    var closeStopOnce sync.Once
+    closeStop := func() {
+        closeStopOnce.Do(func() { close(stop) })
+    }
+
     // 定时器取消
     if cfg.duration > 0 {
         time.AfterFunc(cfg.duration, func() {
             fmt.Println("到达duration，退出...")
-            close(stop)
+            closeStop()
         })
     }
 
@@ -333,13 +323,16 @@ func main() {
                     continue
                 }
                 fmt.Printf("收到信号: %v，准备退出...\n", s)
-                close(stop)
+                closeStop()
                 return
             case <-done:
                 return
             }
         }
     }()
+
+    // 分配前预检：Linux 下若目标内存远超可用内存，先警告（避免 make OOM 直接崩溃）
+    warnIfLikelyOOM(cfg.memMB)
 
     // 启动CPU负载
     startCPU(stop, cfg.cpuWorkers, cfg.cpuLoad)
@@ -382,6 +375,8 @@ func startCPU(stop <-chan struct{}, workers int, load int) {
                     }
                 }
             } else { // 部分负载
+                idleTimer := time.NewTimer(idle)
+                defer idleTimer.Stop()
                 for {
                     start := time.Now()
                     for time.Since(start) < busy {
@@ -392,11 +387,18 @@ func startCPU(stop <-chan struct{}, workers int, load int) {
                             // 忙循环
                         }
                     }
-                    // 空闲
+                    // 空闲（复用 timer，避免每周期新建）
+                    if !idleTimer.Stop() {
+                        select {
+                        case <-idleTimer.C:
+                        default:
+                        }
+                    }
+                    idleTimer.Reset(idle)
                     select {
                     case <-stop:
                         return
-                    case <-time.After(idle):
+                    case <-idleTimer.C:
                     }
                 }
             }
@@ -416,6 +418,37 @@ func spinUntil(stop <-chan struct{}, d time.Duration) {
     }
 }
 
+// warnIfLikelyOOM 在 Linux 下粗略预估可用内存（含swap），
+// 目标分配明显超过时给出警告。仅提示，不阻止分配。
+func warnIfLikelyOOM(totalMB int) {
+    if runtime.GOOS != "linux" || totalMB <= 0 {
+        return
+    }
+    data, err := os.ReadFile("/proc/meminfo")
+    if err != nil {
+        return
+    }
+    var memAvailableKB, swapFreeKB int64
+    for _, line := range strings.Split(string(data), "\n") {
+        fields := strings.Fields(line)
+        if len(fields) < 2 {
+            continue
+        }
+        switch fields[0] {
+        case "MemAvailable:":
+            memAvailableKB, _ = strconv.ParseInt(fields[1], 10, 64)
+        case "SwapFree:":
+            swapFreeKB, _ = strconv.ParseInt(fields[1], 10, 64)
+        }
+    }
+    usableKB := memAvailableKB + swapFreeKB
+    needKB := int64(totalMB) * 1024
+    if usableKB > 0 && needKB > usableKB {
+        fmt.Printf("警告: 目标内存 %dMB 可能超过系统可用内存(约 %.1fGB 含swap)，继续分配可能触发 OOM 崩溃\n",
+            totalMB, float64(usableKB)/1024/1024)
+    }
+}
+
 // allocateMemory 分配指定大小的内存，总量为totalMB，分块大小为chunkMB。
 // 若rateMB<=0，则一次性分配；否则按速率(每秒)逐步分配。
 func allocateMemory(stop <-chan struct{}, totalMB, chunkMB int, rateMB float64, memLock bool) [][]byte {
@@ -424,23 +457,27 @@ func allocateMemory(stop <-chan struct{}, totalMB, chunkMB int, rateMB float64, 
     }
     totalBytes := int64(totalMB) * 1024 * 1024
     chunkBytes := int64(chunkMB) * 1024 * 1024
-    if chunkBytes <= 0 {
-        chunkBytes = 16 * 1024 * 1024
-    }
+    // chunkMB 已在 parseFlags 修正为正数，此处不再重复兜底
 
     var blocks [][]byte
     var allocated int64
 
     touchChunk := func(b []byte) {
         // 每页触碰一次，确保物理映射，减少仅虚拟保留的情况
-        page := 4096
-        for i := 0; i < len(b); i += page {
+        for i := 0; i < len(b); i += pageSize {
             b[i]++
         }
     }
 
     if rateMB <= 0 { // 一次性分配
         for allocated < totalBytes {
+            // 分配期间也响应停止信号，避免大内存分配无法中断
+            select {
+            case <-stop:
+                fmt.Printf("内存分配中断: %d/%d MB\n", allocated/1024/1024, totalBytes/1024/1024)
+                return blocks
+            default:
+            }
             // 处理最后一块不足chunk大小的情况
             size := chunkBytes
             remain := totalBytes - allocated
@@ -512,17 +549,17 @@ func allocateMemory(stop <-chan struct{}, totalMB, chunkMB int, rateMB float64, 
 // startChurn 持续写入已分配内存，制造内存带宽与缓存压力。
 func startChurn(stop <-chan struct{}, blocks [][]byte) {
     go func() {
-        page := 4096
         for {
             for _, blk := range blocks {
-                for i := 0; i < len(blk); i += page {
+                for i := 0; i < len(blk); i += pageSize {
                     blk[i]++
                 }
-            }
-            select {
-            case <-stop:
-                return
-            default:
+                // 每块后检查停止信号，避免大内存时退出延迟
+                select {
+                case <-stop:
+                    return
+                default:
+                }
             }
         }
     }()
