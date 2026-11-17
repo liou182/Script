@@ -9,6 +9,3 @@ target/
 # Python 缓存
 __pycache__/
 *.pyc
-
-# PyInstaller 构建中间产物（成品 exe 在 dist/ 另行提交）
-build/
