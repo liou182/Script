@@ -1,0 +1,7 @@
+# 运行依赖
+paramiko>=3.4.0
+cryptography>=42.0.0
+Pillow>=10.0.0
+
+# 打包 exe 时另需(不在本文件内安装):
+#   pip install pyinstaller
