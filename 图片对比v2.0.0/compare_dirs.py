@@ -45,7 +45,8 @@ from typing import Dict, Tuple, List, Optional, Callable
 # ---------------------------------------------------------------------------
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff"}
-MAX_SECONDARY_BYTES = 16 * 1024 * 1024   # 超过此大小不做二次比对
+MAX_SECONDARY_BYTES = 16 * 1024 * 1024   # 文本/二进制二次比对读取上限
+IMAGE_MAX_BYTES = 128 * 1024 * 1024      # 图片二次比对读取上限(大图需完整解码才能算 dHash)
 TEXT_COMPARE_CHARS = 30000               # 文本相似度最多比对的字符数
 KEEP_LIMIT = 200000                      # 每类结果内存最多保留条数
 
@@ -812,9 +813,13 @@ def compare_pair_external(
             info["common"] += len(common)
 
             # 尺寸预筛: 大小不同 -> 内容必然不同, 跳过哈希
+            # 注意: 图片即使尺寸不同也可能视觉相似, 不做尺寸预筛, 强制走 MD5 + 图片相似度
             same_size: List[str] = []
             for rel in common:
-                if a_map[rel] == b_map[rel]:
+                ext = os.path.splitext(rel)[1].lower()
+                if ext in IMAGE_EXTS:
+                    same_size.append(rel)
+                elif a_map[rel] == b_map[rel]:
                     same_size.append(rel)
                 else:
                     emit("differs", {
@@ -913,18 +918,20 @@ def compare_pair_external(
 
                 secondary_used += 1
                 ext = os.path.splitext(rel)[1].lower()
+                # 图片需完整读取才能正确解码算 dHash, 使用更大的读取上限
+                read_limit = IMAGE_MAX_BYTES if ext in IMAGE_EXTS else MAX_SECONDARY_BYTES
                 if a_remote:
-                    a_provider = (lambda p=a_abs: remote_read_bytes(
-                        ssh_client, p, MAX_SECONDARY_BYTES))
+                    a_provider = (lambda p=a_abs, rl=read_limit: remote_read_bytes(
+                        ssh_client, p, rl))
                 else:
-                    a_provider = (lambda p=a_abs: local_read_bytes(
-                        p, MAX_SECONDARY_BYTES))
+                    a_provider = (lambda p=a_abs, rl=read_limit: local_read_bytes(
+                        p, rl))
                 if b_remote:
-                    b_provider = (lambda p=b_abs: remote_read_bytes(
-                        ssh_client, p, MAX_SECONDARY_BYTES))
+                    b_provider = (lambda p=b_abs, rl=read_limit: remote_read_bytes(
+                        ssh_client, p, rl))
                 else:
-                    b_provider = (lambda p=b_abs: local_read_bytes(
-                        p, MAX_SECONDARY_BYTES))
+                    b_provider = (lambda p=b_abs, rl=read_limit: local_read_bytes(
+                        p, rl))
 
                 sec = secondary_compare(ext, a_provider, b_provider, threshold)
                 entry["secondary"] = sec
@@ -1218,10 +1225,14 @@ def compare_pairs(
                 prog(pair_base + pair_span, f"{label} 完成")
                 continue
 
-            # ---- 尺寸预筛: 大小不同必然内容不同, 直接判定, 跳过 MD5 ----
+            # ---- 尺寸预筛: 大小不同 -> 内容必然不同(跳过 MD5) ----
+            # 注意: 图片即使尺寸不同也可能视觉相似, 不做尺寸预筛, 强制走 MD5 + 图片相似度
             same_size_common: List[str] = []
             for rel in common:
-                if a_sizes.get(rel, -1) == b_sizes.get(rel, -1):
+                ext = os.path.splitext(rel)[1].lower()
+                if ext in IMAGE_EXTS:
+                    same_size_common.append(rel)
+                elif a_sizes.get(rel, -1) == b_sizes.get(rel, -1):
                     same_size_common.append(rel)
                 else:
                     emit("differs", {
@@ -1289,24 +1300,26 @@ def compare_pairs(
                 if a_md5 == b_md5:
                     emit("matched", entry)
                 else:
+                    # 图片需完整读取才能正确解码算 dHash, 使用更大的读取上限
+                    read_limit = IMAGE_MAX_BYTES if ext in IMAGE_EXTS else MAX_SECONDARY_BYTES
                     # 准备二次比对的惰性 provider —— per-side
                     if a_is_remote:
                         a_provider: Callable[[], bytes] = (
-                            lambda p=a_abs: remote_read_bytes(
-                                ssh_client, p, MAX_SECONDARY_BYTES))
+                            lambda p=a_abs, rl=read_limit: remote_read_bytes(
+                                ssh_client, p, rl))
                     else:
                         a_provider = (
-                            lambda p=a_abs: local_read_bytes(
-                                p, MAX_SECONDARY_BYTES))
+                            lambda p=a_abs, rl=read_limit: local_read_bytes(
+                                p, rl))
 
                     if b_is_remote:
                         b_provider: Callable[[], bytes] = (
-                            lambda p=b_abs: remote_read_bytes(
-                                ssh_client, p, MAX_SECONDARY_BYTES))
+                            lambda p=b_abs, rl=read_limit: remote_read_bytes(
+                                ssh_client, p, rl))
                     else:
                         b_provider = (
-                            lambda p=b_abs: local_read_bytes(
-                                p, MAX_SECONDARY_BYTES))
+                            lambda p=b_abs, rl=read_limit: local_read_bytes(
+                                p, rl))
 
                     sec = secondary_compare(ext, a_provider, b_provider, threshold)
                     entry["secondary"] = sec
