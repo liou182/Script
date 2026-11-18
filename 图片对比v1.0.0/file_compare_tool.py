@@ -1,0 +1,1171 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+文件对比工具 - 统一入口 GUI
+
+三个顶层 Tab 管理三种对比模式:
+  ① 本地对比 (Windows 本地目录 vs 本地目录)
+  ② 远程对比 (同一 SSH 主机上 Linux 目录 vs Linux 目录)
+  ③ 本地↔远程对比 (本地 Windows 目录 vs 远程 Linux 目录)
+
+功能:
+  - 多目录对批量对比
+  - 三阶段判定:路径名 / MD5 / 相似度二次比对
+  - 结果分类:内容一致 / 相似 / 同名内容不同 / 仅 A / 仅 B / 跨目录重复
+  - 文件操作:按类别+目标侧执行 删除 / 剪切到归档 (保持相对路径)
+  - 操作审计日志自动落盘
+  - 每个 Tab 独立日志目录:
+      logs/local-local/
+      logs/remote-remote/
+      logs/local-remote/
+
+启动:
+  python file_compare_tool.py
+  或双击 dist/file_compare_tool.exe
+"""
+
+import os
+import queue
+import threading
+import traceback
+import datetime
+import csv as _csv
+from typing import List, Dict, Tuple, Optional, Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import deque
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+
+import compare_dirs as core
+
+
+# ===========================================================================
+# 常量
+# ===========================================================================
+
+MODE_LOCAL_LOCAL = "local-local"
+MODE_REMOTE_REMOTE = "remote-remote"
+MODE_LOCAL_REMOTE = "local-remote"
+
+TABS = [
+    (MODE_LOCAL_LOCAL,   "①  本地对比",        "logs/local-local"),
+    (MODE_REMOTE_REMOTE, "②  远程对比",        "logs/remote-remote"),
+    (MODE_LOCAL_REMOTE,  "③  本地↔远程对比",   "logs/local-remote"),
+]
+
+RESULT_TABS = [
+    ("matched",     "内容一致",     "#38761d"),
+    ("similar",     "相似",         "#8a6d00"),
+    ("differs",     "同名内容不同", "#990000"),
+    ("only_a",      "仅 side A",    "#a61c00"),
+    ("only_b",      "仅 side B",    "#b45f06"),
+    ("dup_a",       "side A 重复",  "#1c4587"),
+    ("dup_b",       "side B 重复",  "#674ea7"),
+]
+
+TAB_FULL_TITLE = {
+    "matched":  "内容一致 (MD5)",
+    "similar":  "相似 (MD5 不同)",
+    "differs":  "同名内容不同",
+    "only_a":   "仅 side A 存在",
+    "only_b":   "仅 side B 存在",
+    "dup_a":    "side A 跨目录重复",
+    "dup_b":    "side B 跨目录重复",
+}
+
+DUP_SCOPES = {"dup_a": "a", "dup_b": "b"}
+UI_ROW_LIMIT = 3000
+
+
+# ===========================================================================
+# 后台线程: 对比
+# ===========================================================================
+
+def compare_worker(mode: str,
+                   stop_flag: threading.Event,
+                   ui_queue: queue.Queue,
+                   pairs: List[Dict],
+                   login: Dict,
+                   threshold: float,
+                   csv_out: str,
+                   hash_workers: int,
+                   remote_jobs: int,
+                   log_dir: str):
+
+    os.makedirs(log_dir, exist_ok=True)
+
+    def log(msg):
+        ui_queue.put((mode, "log", msg))
+
+    def row_cb(kind, entry):
+        ui_queue.put((mode, "row", kind,
+                      f"{entry['pair']}:{entry['rel']}",
+                      f"[{entry['label']}] {entry['rel']}",
+                      _fmt_detail(kind, entry)))
+
+    client = None
+    need_ssh = mode != MODE_LOCAL_LOCAL
+
+    try:
+        if need_ssh:
+            log(f"[1/2] 连接 {login['host']}:{login['port']} -> {login['user']}")
+            try:
+                client = core.build_ssh_client(
+                    host=login["host"], port=login["port"],
+                    username=login["user"],
+                    password=login.get("password") or None,
+                    key_file=login.get("key_file") or None,
+                )
+                log(f"      ✓ SSH 连接成功")
+            except Exception as e:
+                # 尝试细分 paramiko 常见错误
+                err_name = type(e).__name__
+                hint = ""
+                emsg = str(e)
+                if "AuthenticationException" in err_name or "auth fail" in emsg.lower():
+                    hint = "(认证失败:检查用户名/密码/私钥)"
+                elif "NoValidConnectionsError" in err_name or "timeout" in emsg.lower() or "timed out" in emsg.lower():
+                    hint = "(连接超时:检查主机IP/端口/防火墙)"
+                elif "SocketError" in err_name or "Name or service not known" in emsg:
+                    hint = "(主机名无法解析)"
+                log(f"      ✗ SSH 连接失败: {err_name}: {emsg} {hint}")
+                ui_queue.put((mode, "done", False, f"SSH 连接失败: {emsg}"))
+                return
+        else:
+            log("[1/2] 本地模式,无需 SSH")
+
+        log(f"[2/2] 开始对比 {len(pairs)} 个目录对 "
+            f"(哈希线程 {hash_workers} / 远程并发 {remote_jobs})")
+
+        def _pair_log(msg):
+            ui_queue.put((mode, "log", msg))
+
+        report = core.compare_pairs(
+            pairs, threshold=threshold,
+            progress_cb=lambda p, t: ui_queue.put((mode, "progress", p, t)),
+            row_cb=row_cb,
+            log_cb=_pair_log,
+            stop_flag=stop_flag,
+            csv_path=csv_out or None,
+            hash_workers=hash_workers,
+            remote_jobs=remote_jobs,
+            ssh_client=client,
+        )
+
+        for p in report["pairs"]:
+            line = (f"  [{p['label']}] A={p['count_a']} B={p['count_b']} "
+                    f"common={p['common']}")
+            if p["error"]:
+                line += f"  错误: {p['error']}"
+            log(line)
+
+        c = report["counts"]
+        log("-" * 60)
+        log(f"汇总  一致={c['matched']}  相似={c['similar']}  "
+            f"不同={c['differs']}  仅 A={c['only_a']}  仅 B={c['only_b']}")
+
+        for scope, name in (("a", "side A"), ("b", "side B")):
+            info = (report.get("duplicates") or {}).get(scope) or {}
+            if info:
+                log(f"{name} 跨目录重复: {info.get('total', 0)} 条"
+                    + (" (明细超限)" if info.get("truncated") else ""))
+
+        if report.get("csv_path"):
+            log(f"[CSV] {report['csv_path']}")
+        if report.get("truncated"):
+            log(f"[注意] {report['truncated']} 超内存上限 "
+                f"{report.get('keep_limit')},界面仅前 {UI_ROW_LIMIT} 行")
+
+        ui_queue.put((mode, "done", True, report))
+
+    except Exception:
+        tb = traceback.format_exc()
+        log("发生错误:\n" + tb)
+        ui_queue.put((mode, "done", False, tb))
+    finally:
+        if client:
+            try:
+                client.close()
+                log("SSH 已关闭.")
+            except Exception:
+                pass
+
+
+# ===========================================================================
+# 后台线程: 文件操作
+# ===========================================================================
+
+def op_worker(mode: str,
+              stop_flag: threading.Event,
+              ui_queue: queue.Queue,
+              report: Dict,
+              kinds: List[str],
+              side: str,
+              action: str,
+              archive_root: str,
+              login: Dict,
+              log_dir: str):
+
+    os.makedirs(log_dir, exist_ok=True)
+    os.makedirs(os.path.join(log_dir, "ops"), exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    audit_log = os.path.join(log_dir, "ops", f"audit_{stamp}.log")
+    audit_csv = os.path.join(log_dir, "ops", f"audit_{stamp}.csv")
+
+    log_f = open(audit_log, "a", encoding="utf-8")
+    csv_f = open(audit_csv, "w", newline="", encoding="utf-8-sig")
+    csv_w = _csv.writer(csv_f)
+    csv_w.writerow(["time", "action", "side", "kind", "src", "dst", "result", "note"])
+
+    def log(msg):
+        ui_queue.put((mode, "op_log", msg))
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        log_f.write(f"[{ts}] {msg}\n")
+        log_f.flush()
+
+    def audit(kind, src, dst, ok, note=""):
+        csv_w.writerow([datetime.datetime.now().isoformat(timespec="seconds"),
+                        action, side, kind, src, dst,
+                        "OK" if ok else "FAIL", note])
+        csv_f.flush()
+
+    def collect_entries(report, kinds, side):
+        path_key = "side_a" if side == "a" else "side_b"
+        seen = set()
+        items = []
+        for k in kinds:
+            for e in report["entries"].get(k, []):
+                src = e.get(path_key, "")
+                if not src or src in seen:
+                    continue
+                seen.add(src)
+                items.append((e["rel"], src, e["label"], k))
+        return items
+
+    def get_pair_for_rel(report, rel):
+        """根据 rel 找到第一个包含它的 pair (取 pair info 里的 side_type)"""
+        # 简化: 取第一个 pair 的 side_type 作为默认
+        return report.get("pairs", [{}])[0]
+
+    try:
+        items = collect_entries(report, kinds, side)
+        if not items:
+            log("所选类别/侧面没有可操作文件.")
+            ui_queue.put((mode, "op_done", True))
+            return
+
+        log(f"[1/2] {action} {len(items)} 个 side {side.upper()} 文件")
+        for k in kinds:
+            n = sum(1 for it in items if it[3] == k)
+            log(f"      {k}: {n}")
+        if action == "move":
+            log(f"      归档根: {archive_root}")
+
+        client = None
+        # 判断目标侧是 local 还是 remote —— 从第一个包含该 side 的 pair 取类型
+        any_pair_with_side = None
+        for p in report.get("pairs", []):
+            if (side == "a" and p.get("side_a_type") == "remote") \
+               or (side == "b" and p.get("side_b_type") == "remote"):
+                any_pair_with_side = p
+                break
+        # 取第一个 pair 做默认类型判断
+        target_is_remote = False
+        if report.get("pairs"):
+            default_pair = report["pairs"][0]
+            target_is_remote = (
+                (side == "a" and default_pair.get("side_a_type") == "remote")
+                or (side == "b" and default_pair.get("side_b_type") == "remote")
+            )
+
+        if target_is_remote:
+            log(f"[2/2] 连接 {login.get('host','?')}:{login.get('port',22)} -> {login.get('user','?')}")
+            try:
+                client = core.build_ssh_client(
+                    host=login["host"], port=login["port"],
+                    username=login["user"],
+                    password=login.get("password") or None,
+                    key_file=login.get("key_file") or None,
+                )
+                # 快速验证连接
+                import time as _t
+                client.exec_command("echo ok")[1].channel.recv_exit_status()
+            except Exception as e:
+                log(f"✗ SSH 连接失败: {e}")
+                ui_queue.put((mode, "op_done", False))
+                return
+        else:
+            log("[2/2] 目标侧是本地,无需 SSH")
+
+        try:
+            if action == "delete":
+                paths = [src for _r, src, _l, _k in items]
+                if target_is_remote and client is None:
+                    raise RuntimeError("SSH client 未就绪,无法远程删除")
+                result = (core.remote_delete(client, paths) if target_is_remote
+                          else core.local_delete(paths))
+                for p in result["ok"]:
+                    kind = next((k for r, s, l, k in items if s == p), "")
+                    audit(kind, p, "", True)
+                    log(f"  ✓ 删除 {p}")
+                for m in result["fail"]:
+                    src = m.split("  (")[0]
+                    kind = next((k for r, s, l, k in items if s == src), "")
+                    audit(kind, src, "", False, m)
+                    log(f"  ✗ {m}")
+                log(f"汇总: 成功 {len(result['ok'])} / 失败 {len(result['fail'])}")
+
+            else:  # move
+                move_items = [(rel, src) for rel, src, _l, _k in items]
+                if target_is_remote and client is None:
+                    raise RuntimeError("SSH client 未就绪,无法远程剪切")
+                result = (core.remote_move_list(client, move_items, archive_root)
+                          if target_is_remote
+                          else core.local_move_list(move_items, archive_root))
+                for src, dst in result["ok"]:
+                    kind = next((k for r, s, l, k in items if s == src), "")
+                    audit(kind, src, dst, True)
+                    log(f"  ✓ {src} -> {dst}")
+                for m in result["fail"]:
+                    log(f"  ✗ {m}")
+                log(f"汇总: 成功 {len(result['ok'])} / 失败 {len(result['fail'])}")
+
+            log(f"[审计] {audit_log}")
+            log(f"[审计] {audit_csv}")
+            ui_queue.put((mode, "op_done", True))
+
+        finally:
+            if client:
+                try:
+                    client.close()
+                    log("SSH 已关闭.")
+                except Exception:
+                    pass
+
+    except Exception:
+        tb = traceback.format_exc()
+        log("发生错误:\n" + tb)
+        ui_queue.put((mode, "op_done", False))
+    finally:
+        try:
+            log_f.close()
+            csv_f.close()
+        except Exception:
+            pass
+
+
+# ===========================================================================
+# 辅助
+# ===========================================================================
+
+def _fmt_detail(kind: str, entry: Dict) -> str:
+    if kind == "matched":
+        return f"MD5 {entry['side_a_md5']}"
+    if kind == "similar":
+        sec = entry.get("secondary") or {}
+        return (f"相似度 {sec.get('score')}% ({sec.get('method')}) "
+                f"{sec.get('note', '')}")
+    if kind == "differs":
+        if entry.get("error"):
+            return f"错误: {entry['error']}"
+        sec = entry.get("secondary") or {}
+        am = (entry.get("side_a_md5") or "")[:10]
+        bm = (entry.get("side_b_md5") or "")[:10]
+        pfx = ""
+        if sec.get("method") not in (None, "", "none"):
+            pfx = f"相似度 {sec.get('score')}%  "
+        return f"{am}.. vs {bm}.. | {pfx}{sec.get('note', '')}"
+    return entry.get("side_a", "") or entry.get("side_b", "")
+
+
+# ===========================================================================
+# GUI —— 每个模式一个完整 Tab
+# ===========================================================================
+
+class ModeTab(ttk.Frame):
+    def __init__(self, master, mode: str, log_dir: str, app):
+        super().__init__(master)
+        self.mode = mode
+        self.log_dir = log_dir
+        self.app = app  # 主应用实例,共享 queue / stop_flag 等
+
+        self.pairs: List[Dict] = []
+        self.last_report: Optional[Dict] = None
+        self.thread: Optional[threading.Thread] = None
+        self.op_thread: Optional[threading.Thread] = None
+        self.stop_flag = threading.Event()
+        self.op_stop_flag = threading.Event()
+
+        self.tab_count: Dict[str, int] = {k: 0 for k, _t, _c in RESULT_TABS}
+        self.tab_rows: Dict[str, int] = {k: 0 for k, _t, _c in RESULT_TABS}
+        self.limit_warned: set = set()
+
+        self._build()
+
+    # ---------- UI ----------
+    def _build(self):
+        need_ssh = (self.mode != MODE_LOCAL_LOCAL)
+        a_is_local = (self.mode in (MODE_LOCAL_LOCAL, MODE_LOCAL_REMOTE))
+        b_is_local = (self.mode == MODE_LOCAL_LOCAL)
+
+        # 顶层左右分割: 左=主操作区  右=运行日志
+        outer = ttk.Panedwindow(self, orient="horizontal")
+        outer.pack(fill="both", expand=True, padx=4, pady=4)
+        self.outer_pane = outer
+        left = ttk.Frame(outer)
+        right = ttk.Frame(outer)
+        outer.add(left, weight=1)
+        outer.add(right, weight=1)
+
+        # ========== 左侧: 垂直三段 ==========
+        # 段 1: SSH + 目录对 + 参数 + 按钮 (固定顶部,fill="x")
+        # 段 2: 结果 Tab (fill="both" expand=True,占最大空间)
+        # 段 3: 文件操作区 (固定底部,fill="x")
+
+        # --- SSH ---
+        if need_ssh:
+            frm_ssh = ttk.LabelFrame(left, text="SSH 连接")
+            frm_ssh.pack(fill="x")
+            frm_ssh.columnconfigure(1, weight=1)
+            frm_ssh.columnconfigure(5, weight=1)
+
+            ttk.Label(frm_ssh, text="主机:").grid(row=0, column=0, sticky="e", padx=4, pady=2)
+            self.var_host = tk.StringVar(value="192.168.212.151")
+            ttk.Entry(frm_ssh, textvariable=self.var_host, width=18).grid(row=0, column=1, sticky="we", padx=4, pady=2)
+            ttk.Label(frm_ssh, text="端口:").grid(row=0, column=2, sticky="e", padx=4, pady=2)
+            self.var_port = tk.StringVar(value="22")
+            ttk.Entry(frm_ssh, textvariable=self.var_port, width=5).grid(row=0, column=3, sticky="w", padx=4, pady=2)
+            ttk.Label(frm_ssh, text="用户:").grid(row=0, column=4, sticky="e", padx=4, pady=2)
+            self.var_user = tk.StringVar(value="root")
+            ttk.Entry(frm_ssh, textvariable=self.var_user, width=14).grid(row=0, column=5, sticky="we", padx=4, pady=2)
+            ttk.Label(frm_ssh, text="密码:").grid(row=0, column=6, sticky="e", padx=4, pady=2)
+            self.var_pwd = tk.StringVar(value="pT1,eS6,yK6!")
+            ttk.Entry(frm_ssh, textvariable=self.var_pwd, show="*", width=14).grid(row=0, column=7, sticky="we", padx=4, pady=2)
+
+        # --- 目录对 + 参数 ---
+        frm_cfg = ttk.LabelFrame(left, text="目录对比配置")
+        frm_cfg.pack(fill="x", pady=(4, 0))
+
+        side_a_label = ("本地目录" if a_is_local else "远程目录")
+        side_b_label = ("本地目录" if b_is_local else "远程目录")
+
+        # side A 独占一行,输入框尽量宽
+        row_a = ttk.Frame(frm_cfg)
+        row_a.pack(fill="x", padx=4, pady=2)
+        ttk.Label(row_a, text=f"side A [{side_a_label}]:", width=18,
+                  anchor="e").pack(side="left")
+        self.var_a = tk.StringVar()
+        ttk.Entry(row_a, textvariable=self.var_a).pack(
+            side="left", fill="x", expand=True, padx=(4, 4))
+        if a_is_local:
+            ttk.Button(row_a, text="选择...", width=8,
+                       command=lambda v=self.var_a: self._pick_dir(v, "side A")).pack(side="left")
+
+        # side B 独占一行
+        row_b = ttk.Frame(frm_cfg)
+        row_b.pack(fill="x", padx=4, pady=2)
+        ttk.Label(row_b, text=f"side B [{side_b_label}]:", width=18,
+                  anchor="e").pack(side="left")
+        self.var_b = tk.StringVar()
+        ttk.Entry(row_b, textvariable=self.var_b).pack(
+            side="left", fill="x", expand=True, padx=(4, 4))
+        if b_is_local:
+            ttk.Button(row_b, text="选择...", width=8,
+                       command=lambda v=self.var_b: self._pick_dir(v, "side B")).pack(side="left")
+
+        # 目录对按钮统一一行
+        row_btns = ttk.Frame(frm_cfg)
+        row_btns.pack(fill="x", padx=4, pady=(4, 2))
+        ttk.Button(row_btns, text="＋ 添加目录对", width=14,
+                   command=self._add_pair).pack(side="left")
+        ttk.Button(row_btns, text="删除选中", width=10,
+                   command=self._remove_pair).pack(side="left", padx=6)
+        ttk.Button(row_btns, text="清空列表", width=10,
+                   command=self._clear_pairs).pack(side="left")
+
+        # 目录对列表
+        frm_pairs = ttk.Frame(frm_cfg)
+        frm_pairs.pack(fill="x", padx=4, pady=(2, 2))
+        self.tree_pairs = ttk.Treeview(
+            frm_pairs, columns=("a", "b"),
+            show="tree headings", height=3, selectmode="extended")
+        self.tree_pairs.heading("#0", text="标签", anchor="w")
+        self.tree_pairs.heading("a", text="side A", anchor="w")
+        self.tree_pairs.heading("b", text="side B", anchor="w")
+        self.tree_pairs.column("#0", width=150, stretch=False)
+        self.tree_pairs.column("a", width=400, stretch=True)
+        self.tree_pairs.column("b", width=400, stretch=True)
+        self.tree_pairs.pack(side="left", fill="x", expand=True)
+        vs_p = ttk.Scrollbar(frm_pairs, orient="vertical", command=self.tree_pairs.yview)
+        self.tree_pairs.configure(yscrollcommand=vs_p.set)
+        vs_p.pack(side="right", fill="y")
+
+        # CSV 一行
+        row_csv = ttk.Frame(frm_cfg)
+        row_csv.pack(fill="x", padx=4, pady=2)
+        self.var_csv_enable = tk.BooleanVar(value=True)
+        ttk.Checkbutton(row_csv, text="导出 CSV 报告",
+                        variable=self.var_csv_enable).pack(side="left")
+        self.var_csv = tk.StringVar(
+            value=os.path.join(self.log_dir, f"report_{datetime.datetime.now().strftime('%Y%m%d')}.csv"))
+        ttk.Entry(row_csv, textvariable=self.var_csv).pack(
+            side="left", fill="x", expand=True, padx=(6, 4))
+        ttk.Button(row_csv, text="浏览...", width=8,
+                   command=self._pick_csv).pack(side="left")
+
+        # 参数一行
+        row_par = ttk.Frame(frm_cfg)
+        row_par.pack(fill="x", padx=4, pady=(0, 4))
+        ttk.Label(row_par, text="相似度阈值(%):").pack(side="left")
+        self.var_threshold = tk.StringVar(value="90")
+        ttk.Entry(row_par, textvariable=self.var_threshold, width=6).pack(side="left", padx=(2, 12))
+        ttk.Label(row_par, text="本地哈希线程:").pack(side="left")
+        self.var_hash = tk.StringVar(value=str(min(8, os.cpu_count() or 4)))
+        ttk.Entry(row_par, textvariable=self.var_hash, width=6).pack(side="left", padx=(2, 12))
+        ttk.Label(row_par, text="远程并发:").pack(side="left")
+        self.var_rjobs = tk.StringVar(value="4")
+        ttk.Entry(row_par, textvariable=self.var_rjobs, width=6).pack(side="left", padx=(2, 0))
+
+        # 按钮 + 进度
+        frm_btn = ttk.Frame(left)
+        frm_btn.pack(fill="x", pady=4)
+        self.btn_start = ttk.Button(frm_btn, text="▶ 开始对比", command=self._start)
+        self.btn_start.pack(side="left")
+        self.btn_stop = ttk.Button(frm_btn, text="■ 中止", command=self._stop, state="disabled")
+        self.btn_stop.pack(side="left", padx=6)
+        self.var_status = tk.StringVar(value="就绪")
+        tk.Label(frm_btn, textvariable=self.var_status, fg="#666").pack(side="left", padx=12)
+        self.pb = ttk.Progressbar(frm_btn, mode="determinate", length=280)
+        self.pb.pack(side="right")
+
+        # --- 结果 Tab (核心区域,占最大空间) ---
+        nb_res = ttk.Notebook(left)
+        nb_res.pack(fill="both", expand=True, pady=(4, 0))
+        self.trees: Dict[str, ttk.Treeview] = {}
+        self.count_labels: Dict[str, tk.Label] = {}
+
+        for key, title, color in RESULT_TABS:
+            tab = ttk.Frame(nb_res)
+            nb_res.add(tab, text=title)
+            bar = ttk.Frame(tab)
+            bar.pack(fill="x", padx=2, pady=(2, 3))
+            ttk.Button(bar, text="导出本页 CSV",
+                       command=lambda k=key: self._export_tab(k)).pack(side="left")
+            tk.Label(bar, text="仅多目录对时分析" if key in DUP_SCOPES
+                             else "界面仅前 3000 行,完整看 CSV",
+                     fg="#777").pack(side="left", padx=8)
+            cl = tk.Label(bar, text="共 0 条", fg=color,
+                          font=("Microsoft YaHei", 9, "bold"))
+            cl.pack(side="right", padx=6)
+            self.count_labels[key] = cl
+
+            body = ttk.Frame(tab)
+            body.pack(fill="both", expand=True)
+            tree = ttk.Treeview(body, columns=("detail",), show="tree headings")
+            tree.heading("#0", text="路径", anchor="w")
+            tree.heading("detail", text="详情", anchor="w")
+            tree.column("#0", width=520, stretch=True)
+            tree.column("detail", width=400, stretch=True)
+            vs = ttk.Scrollbar(body, orient="vertical", command=tree.yview)
+            tree.configure(yscrollcommand=vs.set)
+            tree.pack(side="left", fill="both", expand=True)
+            vs.pack(side="right", fill="y")
+            tree.tag_configure(key, foreground=color)
+            self.trees[key] = tree
+
+        # --- 文件操作区 (固定底部) ---
+        frm_op = ttk.LabelFrame(left, text="文件操作 (对比完成后)")
+        frm_op.pack(fill="x", pady=(4, 0))
+        frm_op.columnconfigure(1, weight=1)
+
+        row1 = ttk.Frame(frm_op)
+        row1.pack(fill="x", padx=4, pady=2)
+        ttk.Label(row1, text="目标侧:").pack(side="left")
+        self.var_side = tk.StringVar(value="a")
+        ttk.Radiobutton(row1, text="side A", variable=self.var_side, value="a").pack(side="left", padx=2)
+        ttk.Radiobutton(row1, text="side B", variable=self.var_side, value="b").pack(side="left", padx=2)
+        tk.Label(row1, text="(另一侧保留)", fg="#777").pack(side="left", padx=10)
+
+        ttk.Label(row1, text="类别:").pack(side="left", padx=(14, 0))
+        self.op_vars: Dict[str, tk.BooleanVar] = {}
+        self.op_btns: Dict[str, tk.Checkbutton] = {}
+        defaults = {"matched": True, "similar": True, "differs": False}
+        for k, label, color in (("matched", "一致", "#38761d"),
+                                ("similar", "相似", "#8a6d00"),
+                                ("differs", "不同", "#990000")):
+            v = tk.BooleanVar(value=defaults[k])
+            self.op_vars[k] = v
+            b = tk.Checkbutton(row1, text=f"{label}(0)",
+                               variable=v, font=("Microsoft YaHei", 9, "bold"))
+            b.pack(side="left", padx=(0, 6))
+            self.op_btns[k] = b
+
+        ttk.Label(row1, text="动作:").pack(side="left", padx=(14, 0))
+        self.var_action = tk.StringVar(value="move")
+        ttk.Radiobutton(row1, text="删除",
+                        variable=self.var_action, value="delete").pack(side="left", padx=2)
+        ttk.Radiobutton(row1, text="剪切到归档",
+                        variable=self.var_action, value="move").pack(side="left", padx=2)
+
+        row2 = ttk.Frame(frm_op)
+        row2.pack(fill="x", padx=4, pady=(0, 2))
+        ttk.Label(row2, text="归档根:").pack(side="left")
+        self.var_archive = tk.StringVar()
+        ttk.Entry(row2, textvariable=self.var_archive).pack(side="left", fill="x", expand=True, padx=4)
+        target_a_local = a_is_local
+        target_b_local = b_is_local
+        if target_a_local and target_b_local:
+            ttk.Button(row2, text="选择目录...", width=10,
+                       command=lambda: self._pick_archive()).pack(side="left")
+        elif target_a_local or target_b_local:
+            ttk.Button(row2, text="选择本地...", width=10,
+                       command=lambda: self._pick_archive()).pack(side="left")
+        else:
+            tk.Label(row2, text="(远程路径,手动填)", fg="#777").pack(side="left")
+
+        row3 = ttk.Frame(frm_op)
+        row3.pack(fill="x", padx=4, pady=(0, 4))
+        self.btn_preview = ttk.Button(row3, text="预览将操作...", command=self._preview)
+        self.btn_preview.pack(side="left")
+        self.btn_run = ttk.Button(row3, text="⚠ 执行操作", command=self._run_op)
+        self.btn_run.pack(side="left", padx=6)
+        self.btn_op_stop = ttk.Button(row3, text="■ 中止", command=self._stop_op, state="disabled")
+        self.btn_op_stop.pack(side="left")
+        self.var_op_status = tk.StringVar(value="等对比完成")
+        tk.Label(row3, textvariable=self.var_op_status, fg="#666").pack(side="left", padx=12)
+        self.pb_op = ttk.Progressbar(row3, mode="determinate", length=160)
+        self.pb_op.pack(side="right")
+
+        # ========== 右侧: 运行日志 / 操作日志 (两个 Tab,省出左侧高度给结果区) ==========
+        nb_log = ttk.Notebook(right)
+        nb_log.pack(fill="both", expand=True)
+        self.nb_log = nb_log
+
+        tab_run = ttk.Frame(nb_log)
+        nb_log.add(tab_run, text=f"运行日志 ({self.mode})")
+        self.txt_log = tk.Text(tab_run, wrap="none", font=("Consolas", 9))
+        vs2 = ttk.Scrollbar(tab_run, orient="vertical", command=self.txt_log.yview)
+        hs2 = ttk.Scrollbar(tab_run, orient="horizontal", command=self.txt_log.xview)
+        self.txt_log.configure(yscrollcommand=vs2.set, xscrollcommand=hs2.set)
+        self.txt_log.grid(row=0, column=0, sticky="nsew")
+        tab_run.columnconfigure(0, weight=1)
+        tab_run.rowconfigure(0, weight=1)
+        vs2.grid(row=0, column=1, sticky="ns")
+        hs2.grid(row=1, column=0, sticky="we")
+
+        tab_oplog = ttk.Frame(nb_log)
+        nb_log.add(tab_oplog, text="操作日志")
+        self.txt_op_log = tk.Text(tab_oplog, wrap="none", font=("Consolas", 9))
+        vs3 = ttk.Scrollbar(tab_oplog, orient="vertical", command=self.txt_op_log.yview)
+        hs3 = ttk.Scrollbar(tab_oplog, orient="horizontal", command=self.txt_op_log.xview)
+        self.txt_op_log.configure(yscrollcommand=vs3.set, xscrollcommand=hs3.set)
+        self.txt_op_log.grid(row=0, column=0, sticky="nsew")
+        tab_oplog.columnconfigure(0, weight=1)
+        tab_oplog.rowconfigure(0, weight=1)
+        vs3.grid(row=0, column=1, sticky="ns")
+        hs3.grid(row=1, column=0, sticky="we")
+
+        self.after(200, self.reset_split)
+
+    def reset_split(self):
+        """左操作区 / 右日志 各占一半"""
+        try:
+            self.update_idletasks()
+            self.app._apply_sash(self.outer_pane)
+        except Exception:
+            pass
+
+    # ---------- 文件选择 ----------
+    def _pick_dir(self, var, which):
+        d = filedialog.askdirectory(title=f"选择 {which} 目录")
+        if d:
+            var.set(d)
+
+    def _pick_key(self):
+        f = filedialog.askopenfilename(
+            title="选择 SSH 私钥",
+            filetypes=[("所有文件", "*.*"), ("PEM", "*.pem"), ("OpenSSH", "id_*")])
+        if f:
+            self.var_key.set(f)
+
+    def _pick_csv(self):
+        d = filedialog.asksaveasfilename(
+            title="保存 CSV 报告", defaultextension=".csv",
+            initialfile=self.var_csv.get() or "report.csv",
+            filetypes=[("CSV", "*.csv"), ("所有文件", "*.*")])
+        if d:
+            self.var_csv.set(d)
+
+    def _pick_archive(self):
+        d = filedialog.askdirectory(title="选择归档根目录")
+        if d:
+            self.var_archive.set(d)
+
+    # ---------- 目录对 ----------
+    def _refresh_pairs(self):
+        for i in self.tree_pairs.get_children():
+            self.tree_pairs.delete(i)
+        for i, p in enumerate(self.pairs):
+            self.tree_pairs.insert("", "end", iid=str(i), text=p["label"],
+                                   values=(p["side_a_dir"], p["side_b_dir"]))
+
+    def _add_pair(self, silent=False):
+        a = self.var_a.get().strip()
+        b = self.var_b.get().strip()
+        if not a or not b:
+            if not silent:
+                messagebox.showerror("错误", "请填写 side A 和 side B")
+            return False
+        # 本地侧校验
+        if self.mode != MODE_REMOTE_REMOTE:
+            if not os.path.isdir(a):
+                if not silent:
+                    messagebox.showerror("错误", f"side A 不存在:\n{a}")
+                return False
+        if self.mode != MODE_LOCAL_LOCAL:
+            # remote side B: 不校验,SSH 连上后才知道
+            pass
+        else:
+            if not os.path.isdir(b):
+                if not silent:
+                    messagebox.showerror("错误", f"side B 不存在:\n{b}")
+                return False
+
+        pair = core.make_pair("", a, b, self.mode)
+        for p in self.pairs:
+            if p["side_a_dir"] == pair["side_a_dir"] \
+               and p["side_b_dir"] == pair["side_b_dir"]:
+                if not silent:
+                    messagebox.showinfo("已存在", "该目录对已在列表")
+                return True
+        self.pairs.append(pair)
+        self._refresh_pairs()
+        self._log(f"[目录对] + {pair['label']}  {pair['side_a_dir']} <-> {pair['side_b_dir']}")
+        return True
+
+    def _remove_pair(self):
+        sel = self.tree_pairs.selection()
+        if not sel:
+            return
+        for iid in sorted((int(s) for s in sel), reverse=True):
+            if 0 <= iid < len(self.pairs):
+                self.pairs.pop(iid)
+        self._refresh_pairs()
+
+    def _clear_pairs(self):
+        if self.pairs and messagebox.askyesno("确认", "清空所有目录对?"):
+            self.pairs.clear()
+            self._refresh_pairs()
+
+    # ---------- SSH 参数 ----------
+    def _collect_login(self):
+        if self.mode == MODE_LOCAL_LOCAL:
+            return {}
+        port = int(self.var_port.get())
+        return {
+            "host": self.var_host.get().strip(),
+            "port": port,
+            "user": self.var_user.get().strip(),
+            "password": self.var_pwd.get(),
+        }
+
+    # ---------- 开始 / 中止 ----------
+    def _reset_tabs(self):
+        for k, tree in self.trees.items():
+            for it in tree.get_children():
+                tree.delete(it)
+            self.tab_count[k] = 0
+            self.tab_rows[k] = 0
+            self._update_count_label(k)
+        self.limit_warned.clear()
+
+    def _update_count_label(self, k):
+        self.count_labels[k].configure(text=f"共 {self.tab_count[k]} 条")
+
+    def _start(self):
+        if not self.pairs:
+            if not self._add_pair(silent=True):
+                messagebox.showerror("错误", "请至少添加一个目录对")
+                return
+
+        # SSH 校验
+        login = {}
+        if self.mode != MODE_LOCAL_LOCAL:
+            try:
+                login = self._collect_login()
+            except Exception as e:
+                messagebox.showerror("SSH 错误", str(e))
+                return
+            if not login["host"]:
+                messagebox.showerror("错误", "请填写 SSH 主机")
+                return
+            if not login["password"]:
+                messagebox.showerror("错误", "请填写 SSH 密码")
+                return
+
+        try:
+            threshold = float(self.var_threshold.get())
+            assert 0 <= threshold <= 100
+            hw = int(self.var_hash.get())
+            rj = int(self.var_rjobs.get())
+            assert 1 <= hw <= 64 and 1 <= rj <= 64
+        except Exception:
+            messagebox.showerror("错误", "参数不合法")
+            return
+
+        self._reset_tabs()
+        self.txt_log.delete("1.0", "end")
+        self.pb["value"] = 0
+        self.var_status.set("运行中...")
+        self.btn_start.configure(state="disabled")
+        self.btn_stop.configure(state="normal")
+        self.stop_flag.clear()
+
+        os.makedirs(self.log_dir, exist_ok=True)
+        csv_out = self.var_csv.get() if self.var_csv_enable.get() else ""
+
+        self.thread = threading.Thread(
+            target=compare_worker,
+            args=(self.mode, self.stop_flag, self.app.queue,
+                  [dict(p) for p in self.pairs], login,
+                  threshold, csv_out, hw, rj, self.log_dir),
+            daemon=True,
+        )
+        self.thread.start()
+
+    def _stop(self):
+        if self.thread and self.thread.is_alive():
+            self.stop_flag.set()
+            self.var_status.set("中止中...")
+
+    # ---------- 文件操作 ----------
+    def _collect_op_items(self):
+        path_key = "side_a" if self.var_side.get() == "a" else "side_b"
+        kinds = [k for k, v in self.op_vars.items() if v.get()]
+        seen, items = set(), []
+        for k in kinds:
+            for e in (self.last_report or {}).get("entries", {}).get(k, []):
+                src = e.get(path_key, "")
+                if not src or src in seen:
+                    continue
+                seen.add(src)
+                items.append((e["rel"], src, e["label"], k))
+        return items, kinds
+
+    def _preview(self):
+        if not self.last_report:
+            messagebox.showwarning("无数据", "请先对比")
+            return
+        items, kinds = self._collect_op_items()
+        if not items:
+            messagebox.showinfo("空", "所选类别/侧面无文件")
+            return
+        act = self.var_action.get()
+        lines = [f"模式: {self.mode}", f"动作: {'删除' if act=='delete' else '剪切'}",
+                 f"目标侧: side {self.var_side.get().upper()}",
+                 f"文件数: {len(items)}"]
+        for k in kinds:
+            n = sum(1 for it in items if it[3] == k)
+            lines.append(f"      {k}: {n}")
+        if act == "move":
+            lines.append(f"归档根: {self.var_archive.get()}")
+        lines.append("-" * 50)
+        for rel, src, label, k in items[:60]:
+            lines.append(f"  [{k}][{label}] {src}")
+        if len(items) > 60:
+            lines.append(f"  ... 还有 {len(items) - 60} 个")
+
+        top = tk.Toplevel(self)
+        top.title("操作预览")
+        top.geometry("760x540")
+        txt = tk.Text(top, wrap="none", font=("Consolas", 10))
+        vs = ttk.Scrollbar(top, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=vs.set)
+        txt.pack(side="left", fill="both", expand=True)
+        vs.pack(side="right", fill="y")
+        txt.insert("1.0", "\n".join(lines))
+        txt.configure(state="disabled")
+
+    def _run_op(self):
+        if not self.last_report:
+            messagebox.showwarning("无数据", "请先对比")
+            return
+        items, kinds = self._collect_op_items()
+        if not items:
+            messagebox.showinfo("空", "所选类别/侧面无文件")
+            return
+        act = self.var_action.get()
+        archive = self.var_archive.get().strip()
+        if act == "move" and not archive:
+            messagebox.showerror("参数", "剪切必须填归档根目录")
+            return
+
+        login = {}
+        # 判断目标侧是否需要 SSH
+        side = self.var_side.get()
+        target_need_ssh = False
+        for p in (self.last_report.get("pairs") or []):
+            st = p.get("side_a_type" if side == "a" else "side_b_type")
+            if st == "remote":
+                target_need_ssh = True
+                break
+        if target_need_ssh:
+            try:
+                login = self._collect_login()
+            except Exception as e:
+                messagebox.showerror("SSH 错误", str(e))
+                return
+
+        if not messagebox.askyesno(
+                "⚠ 危险操作",
+                f"side {side.upper()} 的 {len(items)} 个文件\n"
+                f"将{'永久删除' if act=='delete' else '剪切到归档'}!\n\n"
+                f"动作: {'删除' if act=='delete' else '剪切'}\n"
+                f"类别: {kinds}\n"
+                f"归档根: {archive or '(N/A)'}\n\n确定?"):
+            return
+
+        self.txt_op_log.delete("1.0", "end")
+        try:
+            self.nb_log.select(1)   # 自动切到「操作日志」页
+        except Exception:
+            pass
+        self.pb_op["value"] = 0
+        self.var_op_status.set("执行中...")
+        self.btn_run.configure(state="disabled")
+        self.btn_preview.configure(state="disabled")
+        self.btn_op_stop.configure(state="normal")
+        self.op_stop_flag.clear()
+
+        self.op_thread = threading.Thread(
+            target=op_worker,
+            args=(self.mode, self.op_stop_flag, self.app.queue,
+                  self.last_report, kinds, side, act, archive, login,
+                  self.log_dir),
+            daemon=True,
+        )
+        self.op_thread.start()
+
+    def _stop_op(self):
+        if self.op_thread and self.op_thread.is_alive():
+            self.op_stop_flag.set()
+            self.var_op_status.set("中止中...")
+
+    # ---------- 导出 ----------
+    def _export_tab(self, k):
+        if not self.last_report:
+            return
+        if k in DUP_SCOPES:
+            scope = DUP_SCOPES[k]
+            info = (self.last_report.get("duplicates") or {}).get(scope) or {}
+            if not info.get("total"):
+                messagebox.showinfo("空", "该页无记录")
+                return
+            path = filedialog.asksaveasfilename(
+                title=f"导出 {TAB_FULL_TITLE[k]}", defaultextension=".csv",
+                initialfile=f"{self.mode}_{k}.csv",
+                filetypes=[("CSV", "*.csv")])
+            if not path:
+                return
+            try:
+                n = core.export_duplicates_csv(self.last_report, scope, path)
+                self._log(f"[导出] {k}: {n} 条 -> {path}")
+            except Exception as e:
+                messagebox.showerror("失败", str(e))
+            return
+
+        entries = self.last_report.get("entries", {}).get(k) or []
+        if not entries:
+            messagebox.showinfo("空", "该页无记录")
+            return
+        path = filedialog.asksaveasfilename(
+            title=f"导出 {TAB_FULL_TITLE[k]}", defaultextension=".csv",
+            initialfile=f"{self.mode}_{k}.csv",
+            filetypes=[("CSV", "*.csv")])
+        if not path:
+            return
+        try:
+            n = core.export_entries_csv(self.last_report, [k], path)
+            extra = ""
+            if k in (self.last_report.get("truncated") or []):
+                extra = f" (完整见 {self.last_report.get('csv_path', '')})"
+            messagebox.showinfo("已导出", f"{n} 条{extra} ->\n{path}")
+            self._log(f"[导出] {k}: {n} 条 -> {path}")
+        except Exception as e:
+            messagebox.showerror("失败", str(e))
+
+    # ---------- 日志 ----------
+    def _log(self, msg):
+        ts = datetime.datetime.now().strftime("%H:%M:%S")
+        self.txt_log.insert("end", f"[{ts}] {msg}\n")
+        self.txt_log.see("end")
+
+
+# ===========================================================================
+# 主应用
+# ===========================================================================
+
+class FileCompareApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("文件对比工具 v1.0")
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        # 按屏幕实际可用区域自适应(小屏 1366x768 也能完整显示,不被裁掉底部)
+        w = max(1000, min(sw - 40, 1500))
+        h = max(640, min(sh - 90, 960))
+        x = max(0, (sw - w) // 2)
+        y = max(0, (sh - h) // 2 - 20)
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        self.minsize(980, 620)
+
+        self.queue: queue.Queue = queue.Queue()
+        self.tabs: Dict[str, ModeTab] = {}
+
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        try:
+            style.configure("TNotebook.Tab", padding=(14, 5),
+                            font=("Microsoft YaHei", 11, "bold"))
+        except Exception:
+            pass
+
+        top = ttk.Notebook(self)
+        top.pack(fill="both", expand=True, padx=6, pady=6)
+        self.top_nb = top
+
+        for mode, title, log_dir in TABS:
+            os.makedirs(log_dir, exist_ok=True)
+            frm = ttk.Frame(top)
+            top.add(frm, text=title)
+            mt = ModeTab(frm, mode, log_dir, self)
+            mt.pack(fill="both", expand=True)
+            self.tabs[mode] = mt
+
+        top.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+        self.after(100, self._drain)
+
+    def _on_tab_changed(self, _event=None):
+        """切换 Tab 后重新把该 Tab 的左右分成 50/50"""
+        try:
+            frm = self.nametowidget(self.top_nb.select())
+        except Exception:
+            return
+        for t in self.tabs.values():
+            if t.master is frm:
+                self.after(80, t.reset_split)
+                break
+
+    def _apply_sash(self, pane):
+        try:
+            w = pane.winfo_width()
+            if w > 400:
+                pane.sashpos(0, int(w * 0.5))
+        except Exception:
+            pass
+
+    def _drain(self):
+        try:
+            while True:
+                msg = self.queue.get_nowait()
+                mode = msg[0]
+                rest = msg[1:]
+                t = self.tabs.get(mode)
+                if t is None:
+                    continue
+                kind = rest[0]
+
+                if kind == "log":
+                    t._log(rest[1])
+
+                elif kind == "progress":
+                    t.pb["value"] = rest[1]
+                    if len(rest) > 2:
+                        t.var_status.set(rest[2])
+
+                elif kind == "row":
+                    _, k, uid, disp, det = rest
+                    tr = t.trees[k]
+                    if t.tab_rows[k] < UI_ROW_LIMIT and not tr.exists(uid):
+                        tr.insert("", "end", iid=uid, text=disp,
+                                  values=(det,), tags=(k,))
+                        t.tab_rows[k] += 1
+                    elif t.tab_rows[k] >= UI_ROW_LIMIT and k not in t.limit_warned:
+                        t.limit_warned.add(k)
+                        t._log(f"[提示] {TAB_FULL_TITLE[k]} 超 {UI_ROW_LIMIT} 行,完整看 CSV")
+                    t.tab_count[k] += 1
+                    t._update_count_label(k)
+
+                elif kind == "done":
+                    ok = rest[1]
+                    t.btn_start.configure(state="normal")
+                    t.btn_stop.configure(state="disabled")
+                    t.var_status.set("完成 ✓" if ok else "失败 ✗")
+                    t.pb["value"] = 100 if ok else t.pb["value"]
+                    if ok and len(rest) > 2 and isinstance(rest[2], dict):
+                        t.last_report = rest[2]
+                        counts = t.last_report.get("counts", {})
+                        for k in ("matched", "similar", "differs"):
+                            if k in t.op_btns:
+                                t.op_btns[k].configure(
+                                    text=f"{t.op_btns[k].cget('text').rsplit(' (',1)[0]} "
+                                         f"({counts.get(k, 0)})")
+                        # dup tabs
+                        for dup_k, scope in DUP_SCOPES.items():
+                            info = (t.last_report.get("duplicates") or {}).get(scope) or {}
+                            tr = t.trees.get(dup_k)
+                            if tr is None:
+                                continue
+                            for it in tr.get_children():
+                                tr.delete(it)
+                            shown = 0
+                            for e in (info.get("entries") or [])[:UI_ROW_LIMIT]:
+                                labels = e.get("labels") or []
+                                detail = (f"{len(e['paths'])} 处: "
+                                          + " | ".join(f"[{lab}] {p}"
+                                                       for lab, p in zip(labels, e["paths"])))
+                                uid = f"{dup_k}:{e['rel']}"
+                                tr.insert("", "end", iid=uid, text=e["rel"],
+                                          values=(detail,), tags=(dup_k,))
+                                shown += 1
+                            t.tab_count[dup_k] = info.get("total", 0)
+                            t.tab_rows[dup_k] = shown
+                            t._update_count_label(dup_k)
+
+                        t.var_op_status.set("对比完成,可执行文件操作")
+                        t.btn_run.configure(state="normal")
+                        t.btn_preview.configure(state="normal")
+                        t._log("[提示] 结果已缓存")
+                    elif not ok:
+                        messagebox.showerror("失败", str(rest[2])[:600] if len(rest) > 2 else "")
+
+                elif kind == "op_log":
+                    ts = datetime.datetime.now().strftime("%H:%M:%S")
+                    t.txt_op_log.insert("end", f"[{ts}] {rest[1]}\n")
+                    t.txt_op_log.see("end")
+
+                elif kind == "op_progress":
+                    t.pb_op["value"] = rest[1]
+                    if len(rest) > 2:
+                        t.var_op_status.set(rest[2])
+
+                elif kind == "op_done":
+                    ok = rest[1]
+                    t.btn_run.configure(state="normal")
+                    t.btn_preview.configure(state="normal")
+                    t.btn_op_stop.configure(state="disabled")
+                    t.var_op_status.set("操作完成 ✓" if ok else "操作失败 ✗")
+
+        except queue.Empty:
+            pass
+        self.after(100, self._drain)
+
+
+# ===========================================================================
+# 入口
+# ===========================================================================
+
+if __name__ == "__main__":
+    FileCompareApp().mainloop()
