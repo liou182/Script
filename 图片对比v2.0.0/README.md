@@ -136,6 +136,8 @@ dist\file_compare_tool.exe   ← 单文件,无控制台
 
 全部进度保存在 SQLite(`logs/<mode>/sessions/*.db` 与 `logs/<mode>/ops/tasks_*.db`),不依赖内存,支持百万级以上文件。
 
+库文件名包含对比目录信息,例如 `local-local_照片~照片备份_1a2b3c4d5e6f7788.db`、`tasks_local-local_delete_照片~照片备份_1a2b3c4d5e6f_0123456789abcdef.db`,方便直接在目录中辨认属于哪次对比;末尾哈希仍用于保证唯一性。
+
 **对比断点**
 
 - 每比对完一个文件就写入断点库;`done` 表按路径的 CRC32 哈希分成 16 张分片表,单表不会随总量无限膨胀

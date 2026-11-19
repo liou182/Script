@@ -28,6 +28,7 @@ import os
 import uuid
 import posixpath
 import queue
+import re
 import threading
 import traceback
 import datetime
@@ -63,6 +64,32 @@ RESULT_TABS = [
     ("dup_a",       "side A 重复",  "#1c4587"),
     ("dup_b",       "side B 重复",  "#674ea7"),
 ]
+
+_FN_BAD = re.compile(r"[^\w\-.]+", re.UNICODE)
+
+
+def _safe_name(text: str, limit: int = 24) -> str:
+    """把目录名清洗成可安全用于文件名的片段(保留中英文/数字/-/_/.)"""
+    s = _FN_BAD.sub("-", str(text or "")).strip("-._")
+    return s[:limit] or "root"
+
+
+def _dirs_tag(pairs: List[Dict], archive_root: str = "",
+              max_pairs: int = 2) -> str:
+    """根据对比目录对生成可读的文件名片段, 如 data~backup"""
+    parts = []
+    for p in (pairs or [])[:max_pairs]:
+        a = _safe_name(os.path.basename(os.path.normpath(p.get("side_a_dir") or "")))
+        b = _safe_name(os.path.basename(os.path.normpath(p.get("side_b_dir") or "")))
+        parts.append(f"{a}~{b}")
+    if pairs and len(pairs) > max_pairs:
+        parts.append(f"p{len(pairs)}")
+    tag = "_".join(parts) or "root"
+    if archive_root:
+        tag = tag[:60] + "_to_" + _safe_name(
+            os.path.basename(os.path.normpath(archive_root)))
+    return tag[:90]
+
 
 TAB_FULL_TITLE = {
     "matched":  "内容一致 (MD5)",
@@ -466,7 +493,17 @@ def op_worker(mode: str,
             ikey = _h.hexdigest()[:16]
             rid = (report or {}).get("run_id") or "norun"
             ops_path = os.path.join(
+                log_dir, "ops",
+                f"tasks_{mode}_{action}_{_dirs_tag(report.get('pairs'), archive_root)}"
+                f"_{rid[:12]}_{ikey}.db")
+            # 旧命名任务库自动改名, 保留已有断点续操作进度
+            _old_ops = os.path.join(
                 log_dir, "ops", f"tasks_{mode}_{action}_{rid}_{ikey}.db")
+            if not os.path.exists(ops_path) and os.path.exists(_old_ops):
+                try:
+                    os.replace(_old_ops, ops_path)
+                except OSError:
+                    ops_path = _old_ops
             store = SessionStore(ops_path, meta={
                 "mode": mode, "action": action, "count": len(items)})
             stats = store.task_stats()
@@ -1102,7 +1139,15 @@ class ModeTab(ttk.Frame):
                                       errors="surrogateescape")).hexdigest()[:16]
         sess_dir = os.path.join(self.log_dir, "sessions")
         os.makedirs(sess_dir, exist_ok=True)
-        session_path = os.path.join(sess_dir, f"{self.mode}_{skey}.db")
+        session_path = os.path.join(
+            sess_dir, f"{self.mode}_{_dirs_tag(self.pairs)}_{skey}.db")
+        # 旧命名(仅哈希)的会话库自动改名, 保留已有断点进度
+        _old_session = os.path.join(sess_dir, f"{self.mode}_{skey}.db")
+        if not os.path.exists(session_path) and os.path.exists(_old_session):
+            try:
+                os.replace(_old_session, session_path)
+            except OSError:
+                session_path = _old_session
 
         csv_append = False
         if os.path.exists(session_path):
