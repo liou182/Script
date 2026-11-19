@@ -25,6 +25,8 @@
 """
 
 import os
+import uuid
+import posixpath
 import queue
 import threading
 import traceback
@@ -37,6 +39,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 import compare_dirs as core
+from session_store import SessionStore
 
 
 # ===========================================================================
@@ -91,18 +94,61 @@ def compare_worker(mode: str,
                    hash_workers: int,
                    remote_jobs: int,
                    log_dir: str,
-                   external_mode: bool = False):
+                   external_mode: bool = False,
+                   session_path: str = "",
+                   csv_append: bool = False):
 
     os.makedirs(log_dir, exist_ok=True)
 
     def log(msg):
         ui_queue.put((mode, "log", msg))
 
+    # 断点会话库: 记录已完成比对项, 支持续跑
+    store = None
+    if session_path:
+        try:
+            store = SessionStore(session_path, meta={
+                "mode": mode, "pairs": len(pairs),
+                "threshold": threshold, "csv_path": csv_out or "",
+            })
+            dc = store.done_count()
+            if dc:
+                log(f"[断点] 已加载历史进度: {dc} 项已完成, 本次将跳过")
+        except Exception as e:
+            log(f"[断点] 会话库不可用, 本次不记录断点: {e}")
+            store = None
+
+    # 本轮对比的唯一标识: 同一轮(含续跑)复用同一任务库, 重新对比则换新任务库
+    run_id = ""
+    try:
+        if store is not None:
+            run_id = store.get_meta("run_id") or ""
+            if not run_id:
+                run_id = uuid.uuid4().hex
+                store.set_meta({"run_id": run_id})
+    except Exception:
+        run_id = ""
+    if not run_id:
+        run_id = uuid.uuid4().hex
+
+    # 类别行推送限流: 表格只保留前 UI_ROW_LIMIT 行, 计数按批上报
+    row_sent: Dict[str, int] = {}
+    row_pending: Dict[str, int] = {}
+
     def row_cb(kind, entry):
-        ui_queue.put((mode, "row", kind,
-                      f"{entry['pair']}:{entry['rel']}",
-                      f"[{entry['label']}] {entry['rel']}",
-                      _fmt_detail(kind, entry)))
+        sent = row_sent.get(kind, 0)
+        if sent < UI_ROW_LIMIT:
+            row_sent[kind] = sent + 1
+            ui_queue.put((mode, "row", kind,
+                          f"{entry['pair']}:{entry['rel']}",
+                          f"[{entry['label']}] {entry['rel']}",
+                          _fmt_detail(kind, entry)))
+        p = row_pending.get(kind, 0) + 1
+        if p >= 500:
+            row_pending[kind] = 0
+            ui_queue.put((mode, "row_count", kind, p))
+        else:
+            row_pending[kind] = p
 
     client = None
     need_ssh = mode != MODE_LOCAL_LOCAL
@@ -153,7 +199,16 @@ def compare_worker(mode: str,
             remote_jobs=remote_jobs,
             ssh_client=client,
             external_mode=external_mode,
+            session=store,
+            csv_append=csv_append,
         )
+        report["run_id"] = run_id
+
+        # 冲出未满批的类别计数, 保证界面计数准确
+        for k, n in list(row_pending.items()):
+            if n:
+                ui_queue.put((mode, "row_count", k, n))
+                row_pending[k] = 0
 
         for p in report["pairs"]:
             line = (f"  [{p['label']}] A={p['count_a']} B={p['count_b']} "
@@ -186,6 +241,11 @@ def compare_worker(mode: str,
         log("发生错误:\n" + tb)
         ui_queue.put((mode, "done", False, tb))
     finally:
+        if store is not None:
+            try:
+                store.close()
+            except Exception:
+                pass
         if client:
             try:
                 client.close()
@@ -220,17 +280,31 @@ def op_worker(mode: str,
     csv_w = _csv.writer(csv_f)
     csv_w.writerow(["time", "action", "side", "kind", "src", "dst", "result", "note"])
 
+    _log_n = [0]
+
     def log(msg):
         ui_queue.put((mode, "op_log", msg))
         ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         log_f.write(f"[{ts}] {msg}\n")
-        log_f.flush()
+        _log_n[0] += 1
+        if _log_n[0] % 200 == 0:
+            log_f.flush()
+
+    _audit_buf = []
+
+    def audit_flush():
+        if _audit_buf:
+            csv_w.writerows(_audit_buf)
+            _audit_buf.clear()
+            csv_f.flush()
 
     def audit(kind, src, dst, ok, note=""):
-        csv_w.writerow([datetime.datetime.now().isoformat(timespec="seconds"),
-                        action, side, kind, src, dst,
-                        "OK" if ok else "FAIL", note])
-        csv_f.flush()
+        _audit_buf.append([
+            datetime.datetime.now().isoformat(timespec="seconds"),
+            action, side, kind, src, dst,
+            "OK" if ok else "FAIL", note])
+        if len(_audit_buf) >= 2000:
+            audit_flush()
 
     def collect_entries(report, kinds, side):
         path_key = "side_a" if side == "a" else "side_b"
@@ -300,44 +374,156 @@ def op_worker(mode: str,
         else:
             log("[2/2] 目标侧是本地,无需 SSH")
 
+        # ---- O(1) 类别索引, 避免逐项全量扫描(O(N^2)) ----
+        kind_of: Dict[str, str] = {}
+        for _rel, _src, _label, _kind in items:
+            kind_of[_src] = _kind
+
+        # ---- 任务持久化: 支持断点续操作 ----
+        store = None
         try:
-            if action == "delete":
-                paths = [src for _r, src, _l, _k in items]
-                if target_is_remote and client is None:
-                    raise RuntimeError("SSH client 未就绪,无法远程删除")
-                result = (core.remote_delete(client, paths) if target_is_remote
-                          else core.local_delete(paths))
-                for p in result["ok"]:
-                    kind = next((k for r, s, l, k in items if s == p), "")
-                    audit(kind, p, "", True)
-                    log(f"  ✓ 删除 {p}")
-                for m in result["fail"]:
-                    src = m.split("  (")[0]
-                    kind = next((k for r, s, l, k in items if s == src), "")
-                    audit(kind, src, "", False, m)
-                    log(f"  ✗ {m}")
-                log(f"汇总: 成功 {len(result['ok'])} / 失败 {len(result['fail'])}")
+            import hashlib as _hl
+            _h = _hl.md5()
+            for _rel, _src, _label, _kind in items:
+                _h.update(_src.encode("utf-8", errors="surrogateescape"))
+            ikey = _h.hexdigest()[:16]
+            rid = (report or {}).get("run_id") or "norun"
+            ops_path = os.path.join(
+                log_dir, "ops", f"tasks_{mode}_{action}_{rid}_{ikey}.db")
+            store = SessionStore(ops_path, meta={
+                "mode": mode, "action": action, "count": len(items)})
+            stats = store.task_stats()
+            if (stats.get("done") and not stats.get("failed")
+                    and store.pending_count(action) == 0):
+                log(f"[断点] 该批 {len(items)} 项已全部执行完成, 无需重复操作")
+                log("[提示] 如需重新执行, 请在重新对比时选择「重新开始」")
+                ui_queue.put((mode, "op_done", True))
+                return
+            if action == "move":
+                task_rows = [
+                    (rel, src,
+                     (posixpath.join(archive_root, rel) if target_is_remote
+                      else os.path.join(archive_root, rel.replace("/", os.sep))),
+                     k)
+                    for rel, src, _l, k in items]
+            else:
+                task_rows = [(rel, src, "", k) for rel, src, _l, k in items]
+            store.add_tasks(task_rows, action)
+            requeued = store.requeue_failed(action)
+            pn = store.pending_count(action)
+            log(f"[任务] 共 {len(items)} 项, 待执行 {pn} 项"
+                + ("" if pn == len(items) else " (含上次未完成部分)"))
+            if requeued:
+                log(f"[重试] {requeued} 项上次失败/跳过的任务已重置为待执行")
+        except Exception as e:
+            log(f"[断点] 任务库不可用, 本次一次性执行: {e}")
+            store = None
 
-            else:  # move
-                move_items = [(rel, src) for rel, src, _l, _k in items]
-                if target_is_remote and client is None:
-                    raise RuntimeError("SSH client 未就绪,无法远程剪切")
-                result = (core.remote_move_list(client, move_items, archive_root)
-                          if target_is_remote
-                          else core.local_move_list(move_items, archive_root))
-                for src, dst in result["ok"]:
-                    kind = next((k for r, s, l, k in items if s == src), "")
-                    audit(kind, src, dst, True)
-                    log(f"  ✓ {src} -> {dst}")
-                for m in result["fail"]:
-                    log(f"  ✗ {m}")
-                log(f"汇总: 成功 {len(result['ok'])} / 失败 {len(result['fail'])}")
+        BATCH = 5000
+        total_ok = 0
+        total_fail = 0
+        shown = 0
+        done_n = 0
 
+        try:
+            while True:
+                if stop_flag and stop_flag.is_set():
+                    log("已中止; 未完成部分已保存, 下次执行同一批可继续")
+                    break
+
+                if store is not None:
+                    rows = store.fetch_pending(BATCH, action)
+                else:
+                    rows = [(None, rel, src, "", k)
+                            for rel, src, _l, k in items[done_n:done_n + BATCH]]
+                if not rows:
+                    break
+
+                if action == "delete":
+                    if target_is_remote and client is None:
+                        raise RuntimeError("SSH client 未就绪,无法远程删除")
+                    paths = [r[2] for r in rows]
+                    result = (core.remote_delete(client, paths)
+                              if target_is_remote
+                              else core.local_delete(paths))
+                    ok_paths = set(result["ok"])
+                    fail_map = {m.split("  (")[0]: m for m in result["fail"]}
+                    ok_ids, fail_ids = [], []
+                    for r in rows:
+                        if r[2] in ok_paths:
+                            ok_ids.append(r[0])
+                            audit(kind_of.get(r[2], ""), r[2], "", True)
+                            if shown < 500:
+                                log(f"  ✓ 删除 {r[2]}")
+                                shown += 1
+                        else:
+                            fail_ids.append(r[0])
+                            msg = fail_map.get(r[2], f"{r[2]}  删除失败")
+                            audit(kind_of.get(r[2], ""), r[2], "", False, msg)
+                            if shown < 500:
+                                log(f"  ✗ {msg}")
+                                shown += 1
+                    total_ok += len(ok_ids)
+                    total_fail += len(fail_ids)
+                    if store is not None:
+                        store.mark_tasks(ok_ids, "done")
+                        store.mark_tasks(fail_ids, "failed")
+                else:
+                    if target_is_remote and client is None:
+                        raise RuntimeError("SSH client 未就绪,无法远程剪切")
+                    move_items = [(r[1], r[2]) for r in rows]
+                    result = (core.remote_move_list(client, move_items,
+                                                    archive_root)
+                              if target_is_remote
+                              else core.local_move_list(move_items, archive_root))
+                    ok_map = {s: d for s, d in result["ok"]}
+                    fail_map = {}
+                    for m in result["fail"]:
+                        if m.startswith("mv ") and " -> " in m:
+                            fail_map[m[3:].split(" -> ")[0]] = m
+                    ok_ids, fail_ids = [], []
+                    for r in rows:
+                        if r[2] in ok_map:
+                            ok_ids.append(r[0])
+                            audit(kind_of.get(r[2], ""), r[2], ok_map[r[2]], True)
+                            if shown < 500:
+                                log(f"  ✓ {r[2]} -> {ok_map[r[2]]}")
+                                shown += 1
+                        else:
+                            fail_ids.append(r[0])
+                            msg = fail_map.get(r[2], f"mv {r[2]} 失败")
+                            audit(kind_of.get(r[2], ""), r[2], "", False, msg)
+                            if shown < 500:
+                                log(f"  ✗ {msg}")
+                                shown += 1
+                    total_ok += len(ok_ids)
+                    total_fail += len(fail_ids)
+                    if store is not None:
+                        store.mark_tasks(ok_ids, "done")
+                        store.mark_tasks(fail_ids, "failed")
+
+                done_n += len(rows)
+                pct = int(100 * done_n / max(1, len(items)))
+                ui_queue.put((mode, "op_progress", pct,
+                              f"已处理 {done_n}/{len(items)} "
+                              f"(成功 {total_ok} / 失败 {total_fail})"))
+                if done_n % 50000 == 0:
+                    log(f"  … 进度 {done_n}/{len(items)} "
+                        f"(成功 {total_ok} / 失败 {total_fail})")
+
+            audit_flush()
+            log(f"汇总: 成功 {total_ok} / 失败 {total_fail}")
             log(f"[审计] {audit_log}")
             log(f"[审计] {audit_csv}")
             ui_queue.put((mode, "op_done", True))
 
         finally:
+            audit_flush()
+            if store is not None:
+                try:
+                    store.close()
+                except Exception:
+                    pass
             if client:
                 try:
                     client.close()
@@ -587,7 +773,9 @@ class ModeTab(ttk.Frame):
         row1 = ttk.Frame(frm_op)
         row1.pack(fill="x", padx=4, pady=2)
         ttk.Label(row1, text="目标侧:").pack(side="left")
-        self.var_side = tk.StringVar(value="a")
+        # 本地-远程模式默认操作远程侧(side B); 其余模式默认 side A
+        default_side = "b" if (a_is_local and not b_is_local) else "a"
+        self.var_side = tk.StringVar(value=default_side)
         ttk.Radiobutton(row1, text="side A", variable=self.var_side, value="a").pack(side="left", padx=2)
         ttk.Radiobutton(row1, text="side B", variable=self.var_side, value="b").pack(side="left", padx=2)
         tk.Label(row1, text="(另一侧保留)", fg="#777").pack(side="left", padx=10)
@@ -620,14 +808,26 @@ class ModeTab(ttk.Frame):
         ttk.Entry(row2, textvariable=self.var_archive).pack(side="left", fill="x", expand=True, padx=4)
         target_a_local = a_is_local
         target_b_local = b_is_local
-        if target_a_local and target_b_local:
-            ttk.Button(row2, text="选择目录...", width=10,
-                       command=lambda: self._pick_archive()).pack(side="left")
-        elif target_a_local or target_b_local:
-            ttk.Button(row2, text="选择本地...", width=10,
-                       command=lambda: self._pick_archive()).pack(side="left")
-        else:
-            tk.Label(row2, text="(远程路径,手动填)", fg="#777").pack(side="left")
+        # 归档根选择按钮只在"目标侧是本地"时可用;
+        # 目标侧是远程时必须手动填远程路径
+        self._archive_pick_btn = ttk.Button(
+            row2, text="选择本地...", width=10,
+            command=lambda: self._pick_archive())
+        self._archive_hint = tk.Label(row2, text="(远程路径,手动填)", fg="#777")
+
+        def _sync_archive_pick(*_):
+            side_now = self.var_side.get()
+            is_local = target_a_local if side_now == "a" else target_b_local
+            self._archive_pick_btn.pack_forget()
+            self._archive_hint.pack_forget()
+            if is_local:
+                self._archive_pick_btn.pack(side="left")
+            else:
+                self._archive_hint.pack(side="left")
+
+        self._sync_archive_pick = _sync_archive_pick
+        self.var_side.trace_add("write", _sync_archive_pick)
+        _sync_archive_pick()
 
         row3 = ttk.Frame(frm_op)
         row3.pack(fill="x", padx=4, pady=(0, 4))
@@ -830,12 +1030,55 @@ class ModeTab(ttk.Frame):
         os.makedirs(self.log_dir, exist_ok=True)
         csv_out = self.var_csv.get() if self.var_csv_enable.get() else ""
 
+        # ---- 断点会话: 同一目录对/阈值复用同一个会话库 ----
+        import hashlib as _hl
+        key_src = "|".join(
+            [self.mode]
+            + [f"{p['side_a_dir']}<->{p['side_b_dir']}" for p in self.pairs]
+            + [f"th={threshold}"])
+        skey = _hl.md5(key_src.encode("utf-8",
+                                      errors="surrogateescape")).hexdigest()[:16]
+        sess_dir = os.path.join(self.log_dir, "sessions")
+        os.makedirs(sess_dir, exist_ok=True)
+        session_path = os.path.join(sess_dir, f"{self.mode}_{skey}.db")
+
+        csv_append = False
+        if os.path.exists(session_path):
+            try:
+                probe = SessionStore(session_path)
+                done_n = probe.done_count()
+                meta_csv = probe.get_meta("csv_path", "") or ""
+                probe.close()
+                if done_n:
+                    ans = messagebox.askyesnocancel(
+                        "发现未完成的对比",
+                        f"检测到相同目录对的历史进度:\n"
+                        f"已完成 {done_n} 个文件的比对。\n\n"
+                        f"「是」继续上次进度(推荐)\n"
+                        f"「否」重新开始(清空历史进度)\n"
+                        f"「取消」不开始")
+                    if ans is None:
+                        return
+                    if ans:
+                        csv_append = True
+                        if not csv_out and meta_csv:
+                            csv_out = meta_csv
+                    else:
+                        st = SessionStore(session_path)
+                        st.reset()
+                        # 重新开始 => 换新 run_id, 使上一轮已执行的任务库不再复用
+                        st.set_meta({"run_id": uuid.uuid4().hex})
+                        st.close()
+            except Exception as e:
+                self._log(f"[断点] 读取历史会话失败, 本次重新开始: {e}")
+
         self.thread = threading.Thread(
             target=compare_worker,
             args=(self.mode, self.stop_flag, self.app.queue,
                   [dict(p) for p in self.pairs], login,
                   threshold, csv_out, hw, rj, self.log_dir,
-                  bool(self.var_external.get())),
+                  bool(self.var_external.get()),
+                  session_path, csv_append),
             daemon=True,
         )
         self.thread.start()
@@ -1102,7 +1345,11 @@ class FileCompareApp(tk.Tk):
                     elif t.tab_rows[k] >= UI_ROW_LIMIT and k not in t.limit_warned:
                         t.limit_warned.add(k)
                         t._log(f"[提示] {TAB_FULL_TITLE[k]} 超 {UI_ROW_LIMIT} 行,完整看 CSV")
-                    t.tab_count[k] += 1
+
+                elif kind == "row_count":
+                    # 计数按批上报, 避免大结果集逐条推送压垮界面
+                    _, k, n = rest
+                    t.tab_count[k] += n
                     t._update_count_label(k)
 
                 elif kind == "done":

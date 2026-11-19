@@ -836,6 +836,23 @@ def _load_bucket(path: str) -> Dict[str, int]:
     return out
 
 
+def _skip_done(store, pair_idx: int, rels: List[str],
+               chunk: int = 50000) -> List[str]:
+    """从已排序的 rel 列表中剔除断点库中已完成的项(分块查询, 控制内存)"""
+    if not rels or store is None:
+        return rels
+    out: List[str] = []
+    total = len(rels)
+    for i in range(0, total, chunk):
+        part = rels[i:i + chunk]
+        done = store.done_in_range(pair_idx, part[0], part[-1])
+        if done:
+            out.extend(r for r in part if r not in done)
+        else:
+            out.extend(part)
+    return out
+
+
 def _remote_md5_via_sftp(client, abs_path: str) -> str:
     h = hashlib.md5()
     sftp = client.open_sftp()
@@ -1101,6 +1118,9 @@ def compare_pairs(
     ssh_client=None,          # remote-remote 时必传
     external_mode: bool = False,      # 亿级模式: 分桶落盘, 内存不随文件数增长
     bucket_count: int = BUCKET_COUNT,
+    session=None,             # SessionStore: 传入则记录断点并跳过已完成比对项
+    session_progress_cb: Optional[Callable[[int], None]] = None,
+    csv_append: bool = False,  # 断点续跑时追加写 CSV
 ) -> Dict:
     """
     核心对比函数。
@@ -1152,23 +1172,28 @@ def compare_pairs(
     csv_buf: List[List[str]] = []
 
     if csv_path:
-        csv_file = open(csv_path, "w", newline="", encoding="utf-8-sig")
-        csv_writer = csv.writer(csv_file)
-        csv_writer.writerow([
-            f"# compare_dirs report generated at "
-            f"{datetime.datetime.now().isoformat(timespec='seconds')}"
-        ])
-        csv_writer.writerow([f"# similarity_threshold: {threshold}%"])
-        csv_writer.writerow([
-            f"# hash_workers: {hash_workers}, remote_jobs: {remote_jobs}"
-        ])
-        for p in pairs:
+        if csv_append and os.path.exists(csv_path) and os.path.getsize(csv_path) > 0:
+            # 断点续跑: 追加写入, 不重复表头
+            csv_file = open(csv_path, "a", newline="", encoding="utf-8")
+            csv_writer = csv.writer(csv_file)
+        else:
+            csv_file = open(csv_path, "w", newline="", encoding="utf-8-sig")
+            csv_writer = csv.writer(csv_file)
             csv_writer.writerow([
-                f"# pair [{p['label']}] ({p['side_type']}) "
-                f"{p['side_a_dir']} <-> {p['side_b_dir']}"
+                f"# compare_dirs report generated at "
+                f"{datetime.datetime.now().isoformat(timespec='seconds')}"
             ])
-        csv_writer.writerow([])
-        csv_writer.writerow(CSV_HEADER)
+            csv_writer.writerow([f"# similarity_threshold: {threshold}%"])
+            csv_writer.writerow([
+                f"# hash_workers: {hash_workers}, remote_jobs: {remote_jobs}"
+            ])
+            for p in pairs:
+                csv_writer.writerow([
+                    f"# pair [{p['label']}] ({p['side_type']}) "
+                    f"{p['side_a_dir']} <-> {p['side_b_dir']}"
+                ])
+            csv_writer.writerow([])
+            csv_writer.writerow(CSV_HEADER)
         csv_file.flush()
 
     def csv_flush():
@@ -1202,6 +1227,12 @@ def compare_pairs(
         pi = entry["pair"]
         if pi < len(pair_infos):
             pair_infos[pi][kind] += 1
+        if session is not None:
+            # 记录断点: 该 rel 已完成比对, 续跑时不再重复处理
+            try:
+                session.mark_done(pi, entry["rel"])
+            except Exception:
+                pass
         if csv_writer:
             csv_buf.append(entry_to_row(kind, entry))
             if len(csv_buf) >= 500:
@@ -1344,6 +1375,23 @@ def compare_pairs(
             info["only_a"] = len(only_a)
             info["only_b"] = len(only_b)
             info["common"] = len(common)
+
+            # ---- 断点续扫: 跳过已完成的 rel (统计仍按全量) ----
+            if session is not None:
+                n0 = len(only_a) + len(only_b) + len(common)
+                only_a = _skip_done(session, pi, only_a)
+                only_b = _skip_done(session, pi, only_b)
+                common = _skip_done(session, pi, common)
+                skipped = n0 - (len(only_a) + len(only_b) + len(common))
+                if skipped:
+                    if log_cb:
+                        log_cb(f"↻ [{label}] 断点续扫: 已完成 {skipped} 项, "
+                               f"剩余 {n0 - skipped} 项")
+                    if session_progress_cb:
+                        try:
+                            session_progress_cb(session.done_count())
+                        except Exception:
+                            pass
 
             # ---- 直接输出单侧文件 ----
             for rel in only_a:
@@ -1687,6 +1735,8 @@ def compare_pairs(
 
             a_files = None
             b_files = None
+            if session is not None:
+                session.flush_done()
             prog(pair_base + pair_span, f"{label} 完成")
 
         # ---- 多路归并跨侧重复路径 ----
@@ -1736,6 +1786,16 @@ def compare_pairs(
     csv_flush()
     if csv_file:
         csv_file.close()
+    if session is not None:
+        try:
+            session.flush_done()
+            session.set_meta({
+                "finished": "0" if stopped else "1",
+                "last_update": datetime.datetime.now().isoformat(
+                    timespec="seconds"),
+            })
+        except Exception:
+            pass
 
     return {
         "pairs": pair_infos,
