@@ -32,9 +32,7 @@ import threading
 import traceback
 import datetime
 import csv as _csv
-from typing import List, Dict, Tuple, Optional, Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from collections import deque
+from typing import List, Dict, Optional
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
@@ -628,7 +626,7 @@ class ModeTab(ttk.Frame):
             self.var_user = tk.StringVar(value="root")
             ttk.Entry(frm_ssh, textvariable=self.var_user, width=14).grid(row=0, column=5, sticky="we", padx=4, pady=2)
             ttk.Label(frm_ssh, text="密码:").grid(row=0, column=6, sticky="e", padx=4, pady=2)
-            self.var_pwd = tk.StringVar(value="pT1,eS6,yK6!")
+            self.var_pwd = tk.StringVar()
             ttk.Entry(frm_ssh, textvariable=self.var_pwd, show="*", width=14).grid(row=0, column=7, sticky="we", padx=4, pady=2)
 
         # --- 目录对 + 参数 ---
@@ -886,13 +884,6 @@ class ModeTab(ttk.Frame):
         d = filedialog.askdirectory(title=f"选择 {which} 目录")
         if d:
             var.set(d)
-
-    def _pick_key(self):
-        f = filedialog.askopenfilename(
-            title="选择 SSH 私钥",
-            filetypes=[("所有文件", "*.*"), ("PEM", "*.pem"), ("OpenSSH", "id_*")])
-        if f:
-            self.var_key.set(f)
 
     def _pick_csv(self):
         d = filedialog.asksaveasfilename(

@@ -159,6 +159,11 @@ def build_ssh_client(host: str, port: int, username: str,
     """支持密码 / 私钥 / 默认 key 三种认证"""
     import paramiko
     client = paramiko.SSHClient()
+    # 优先复用本机已知主机指纹; 未知主机仍按原行为放行(不改变连接成功率)
+    try:
+        client.load_system_host_keys()
+    except Exception:
+        pass
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
 
     kwargs = dict(hostname=host, port=port, username=username, timeout=timeout)
@@ -234,6 +239,10 @@ def _remote_write_nul_list(client, items: List[str],
                     buf.clear()
             if buf:
                 f.write(bytes(buf))
+        try:
+            sftp.chmod(tmp_path, 0o600)
+        except Exception:
+            pass
     finally:
         sftp.close()
     return tmp_path
