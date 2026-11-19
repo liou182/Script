@@ -212,15 +212,22 @@ def _parse_md5sum_line(line: bytes, out: Dict[str, str]) -> None:
         out[rel] = digest
 
 
-def _remote_write_file_list(client, rel_paths: List[str]) -> str:
-    """把相对路径列表以 NUL 分隔写到远程临时文件"""
-    tmp_path = f"/tmp/.cmp_files_{os.getpid()}_{int(time.time())}.lst"
+def _remote_tmp_path(prefix: str = "cmp") -> str:
+    """生成一个进程内唯一的远程临时文件路径(避免并发/同秒内碰撞)"""
+    return (f"/tmp/.{prefix}_{os.getpid()}_{int(time.time())}_"
+            f"{os.urandom(4).hex()}.lst")
+
+
+def _remote_write_nul_list(client, items: List[str],
+                           prefix: str = "cmp") -> str:
+    """把字符串列表以 NUL 分隔写到远程临时文件, 返回临时路径"""
+    tmp_path = _remote_tmp_path(prefix)
     sftp = client.open_sftp()
     try:
         with sftp.open(tmp_path, "wb") as f:
             buf = bytearray()
-            for rel in rel_paths:
-                buf.extend(rel.encode("utf-8", errors="surrogateescape"))
+            for it in items:
+                buf.extend(it.encode("utf-8", errors="surrogateescape"))
                 buf.append(0)
                 if len(buf) >= 4 * 1024 * 1024:
                     f.write(bytes(buf))
@@ -230,6 +237,38 @@ def _remote_write_file_list(client, rel_paths: List[str]) -> str:
     finally:
         sftp.close()
     return tmp_path
+
+
+def _remote_remove_tmp(client, *tmp_paths: str) -> None:
+    """清理远程临时文件(失败静默, 不影响主流程)"""
+    try:
+        paths = " ".join(shlex.quote(p) for p in tmp_paths if p)
+        if paths:
+            client.exec_command(f'rm -f {paths}')
+    except Exception:
+        pass
+
+
+def _remote_read_tmp_text(client, tmp_path: str,
+                          max_bytes: int = 500 * 1024) -> str:
+    """读取远程临时文件文本(失败返回空串, 不影响主流程)"""
+    if not tmp_path:
+        return ""
+    try:
+        sftp = client.open_sftp()
+        try:
+            with sftp.open(tmp_path, "rb") as f:
+                data = f.read(max_bytes)
+        finally:
+            sftp.close()
+        return data.decode("utf-8", errors="replace").strip()
+    except Exception:
+        return ""
+
+
+def _remote_write_file_list(client, rel_paths: List[str]) -> str:
+    """把相对路径列表以 NUL 分隔写到远程临时文件"""
+    return _remote_write_nul_list(client, rel_paths, prefix="cmp_files")
 
 
 def remote_md5_map(client, remote_dir: str,
@@ -395,31 +434,70 @@ def local_move_list(items: List[Tuple[str, str]], archive_root: str,
 
 def remote_delete(client, paths: List[str],
                   progress_cb=None) -> Dict[str, List[str]]:
-    """批量删除远程路径"""
+    """
+    批量删除远程路径。
+
+    批量实现: 只上传一份 NUL 清单, 再由远端一次 xargs + rm -rf 执行。
+    rm -rf 对文件和目录通用, 因此不再需要逐路径 remote_is_dir 探测,
+    SSH 往返次数从"每文件 2 次"降为"上传 1 次 + 执行 1 次"。
+    返回结构与逐文件版本保持一致: {"ok": [...], "fail": [...]}
+    """
     ok: List[str] = []
     fail: List[str] = []
     total = len(paths)
 
-    for idx, p in enumerate(paths, 1):
-        try:
-            if remote_is_dir(client, p):
-                cmd = f'rm -rf {shlex.quote(p)}'
-            else:
-                cmd = f'rm -f {shlex.quote(p)}'
-            _stdin, stdout, stderr = client.exec_command(cmd)
-            ec = stdout.channel.recv_exit_status()
-            err = stderr.read().decode(errors="replace").strip()
-            if ec == 0:
-                ok.append(p)
-            else:
-                fail.append(f"{p}  (exit={ec}) {err}")
-        except Exception as e:
-            fail.append(f"{p}  ({e})")
-        if progress_cb:
-            try:
-                progress_cb(idx, total, p, "del")
-            except Exception:
-                pass
+    if not paths:
+        return {"ok": ok, "fail": fail}
+
+    list_tmp = ""
+    err_tmp = ""
+    try:
+        list_tmp = _remote_write_nul_list(client, paths, "cmp_rm")
+        err_tmp = _remote_tmp_path("cmp_rmerr")
+
+        script = (
+            'if rm -rf -- "$0"; then '
+            'printf "OK\\000%s\\000" "$0"; '
+            'else '
+            'printf "FAIL\\000%s\\000" "$0"; '
+            'fi'
+        )
+        cmd = (f'xargs -0 -a {shlex.quote(list_tmp)} -r -n 1 '
+               f'sh -c {shlex.quote(script)} 2>>{shlex.quote(err_tmp)}')
+        _stdin, out, _err = client.exec_command(cmd)
+
+        done = 0
+        buf = b""
+        fields: deque = deque()
+        while True:
+            chunk = out.read(256 * 1024)
+            if not chunk:
+                break
+            buf += chunk
+            while b"\0" in buf:
+                piece, buf = buf.split(b"\0", 1)
+                fields.append(piece.decode("utf-8", errors="surrogateescape"))
+            while len(fields) >= 2:
+                status = fields.popleft()
+                p = fields.popleft()
+                if status == "OK":
+                    ok.append(p)
+                else:
+                    fail.append(f"{p}  (删除失败)")
+                done += 1
+                if progress_cb:
+                    try:
+                        progress_cb(done, total, p, "del")
+                    except Exception:
+                        pass
+
+        if fail:
+            err_text = _remote_read_tmp_text(client, err_tmp)
+            if err_text:
+                # 附加到已有失败项, 避免多出一条无法对应路径的记录
+                fail[-1] = f"{fail[-1]}  (远端错误: {err_text[:800]})"
+    finally:
+        _remote_remove_tmp(client, list_tmp, err_tmp)
 
     return {"ok": ok, "fail": fail}
 
@@ -430,41 +508,103 @@ def remote_move_list(client, items: List[Tuple[str, str]],
     """
     把远程文件 mv 到 archive_root 下,保持相对路径不变。
     items = [(rel_path, src_abs_path), ...]
+
+    批量实现: 本地先去重父目录, 上传两份 NUL 清单, 再由远端:
+      1) 一次 xargs + mkdir -p 建好所有父目录(去重后)
+      2) 一次 xargs + mv 循环搬移, 逐条以 NUL 分隔回传结果
+    SSH 往返次数从"每文件 2 次"降为固定几次, 远端仍是本地 mv, 速度大幅提升。
+    返回结构与逐文件版本保持一致: {"ok": [(src, dst)], "fail": [...]}
     """
     ok: List[Tuple[str, str]] = []
     fail: List[str] = []
     total = len(items)
 
+    # 归档根必须先建好(空清单时也要保证归档根存在)
     _stdin, stdout, stderr = client.exec_command(
         f'mkdir -p {shlex.quote(archive_root)}')
     if stdout.channel.recv_exit_status() != 0:
         err = stderr.read().decode(errors="replace").strip()
         return {"ok": ok, "fail": [f"归档根创建失败: {err}"]}
 
-    for idx, (rel, src_abs) in enumerate(items, 1):
+    if not items:
+        return {"ok": ok, "fail": fail}
+
+    # 1) 本地整理: src/dst 交替清单 + 去重后的父目录清单
+    pairs: List[str] = []
+    parents: List[str] = []
+    seen_parents = set()
+    for rel, src_abs in items:
         dst_abs = posixpath.join(archive_root, rel)
         dst_parent = posixpath.dirname(dst_abs)
+        pairs.append(src_abs)
+        pairs.append(dst_abs)
+        if dst_parent and dst_parent not in seen_parents:
+            seen_parents.add(dst_parent)
+            parents.append(dst_parent)
 
-        _stdin, stdout, stderr = client.exec_command(
-            f'mkdir -p {shlex.quote(dst_parent)}')
-        if stdout.channel.recv_exit_status() != 0:
-            fail.append(f"mkdir {dst_parent} 失败: "
-                        f"{stderr.read().decode(errors='replace').strip()}")
-        else:
-            _stdin, stdout, stderr = client.exec_command(
-                f'mv -f {shlex.quote(src_abs)} {shlex.quote(dst_abs)}')
-            mv_ec = stdout.channel.recv_exit_status()
-            mv_err = stderr.read().decode(errors="replace").strip()
-            if mv_ec == 0:
-                ok.append((src_abs, dst_abs))
-            else:
-                fail.append(f"mv {src_abs} -> {dst_abs} exit={mv_ec} {mv_err}")
+    parents_tmp = ""
+    pairs_tmp = ""
+    err_tmp = ""
+    try:
+        parents_tmp = _remote_write_nul_list(client, parents, "cmp_mkdir")
+        pairs_tmp = _remote_write_nul_list(client, pairs, "cmp_mvpair")
+        err_tmp = _remote_tmp_path("cmp_mverr")
 
-        if progress_cb:
-            try:
-                progress_cb(idx, total, src_abs, "mv")
-            except Exception:
-                pass
+        # 2) 一次往返内建好所有父目录(已去重, 分批避免命令行过长)
+        if parents:
+            _sin, pout, perr = client.exec_command(
+                f'xargs -0 -a {shlex.quote(parents_tmp)} -r -n 300 '
+                f'mkdir -p --')
+            p_ec = pout.channel.recv_exit_status()
+            if p_ec != 0:
+                p_err = perr.read().decode(errors="replace").strip()
+                fail.append(f"批量创建父目录失败 (exit={p_ec}) {p_err}")
+
+        # 3) 一次往返内批量 mv, 逐条以 NUL 分隔回传 OK/FAIL
+        script = (
+            'if mv -f -- "$0" "$1"; then '
+            'printf "OK\\000%s\\000%s\\000" "$0" "$1"; '
+            'else '
+            'printf "FAIL\\000%s\\000%s\\000" "$0" "$1"; '
+            'fi'
+        )
+        cmd = (f'xargs -0 -a {shlex.quote(pairs_tmp)} -r -n 2 '
+               f'sh -c {shlex.quote(script)} 2>>{shlex.quote(err_tmp)}')
+        _sin, out, _err = client.exec_command(cmd)
+
+        done = 0
+        buf = b""
+        fields: deque = deque()
+        while True:
+            chunk = out.read(256 * 1024)
+            if not chunk:
+                break
+            buf += chunk
+            while b"\0" in buf:
+                piece, buf = buf.split(b"\0", 1)
+                fields.append(piece.decode("utf-8", errors="surrogateescape"))
+            while len(fields) >= 3:
+                status = fields.popleft()
+                src = fields.popleft()
+                dst = fields.popleft()
+                if status == "OK":
+                    ok.append((src, dst))
+                else:
+                    fail.append(f"mv {src} -> {dst} 失败")
+                done += 1
+                if progress_cb:
+                    try:
+                        progress_cb(done, total, src, "mv")
+                    except Exception:
+                        pass
+
+        if fail:
+            err_text = _remote_read_tmp_text(client, err_tmp)
+            if err_text:
+                # 附加到已有失败项, 避免多出一条无法对应路径的记录
+                fail[-1] = f"{fail[-1]}  (远端错误: {err_text[:800]})"
+    finally:
+        _remote_remove_tmp(client, parents_tmp, pairs_tmp, err_tmp)
 
     return {"ok": ok, "fail": fail}
 
