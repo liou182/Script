@@ -82,6 +82,50 @@ UI_ROW_LIMIT = 3000
 # 后台线程: 对比
 # ===========================================================================
 
+_STATUS_TO_KIND = {
+    "ONLY_A": "only_a", "ONLY_B": "only_b",
+    "MATCHED": "matched", "SIMILAR": "similar", "DIFFERS": "differs",
+}
+
+
+def _backfill_from_csv(path, mode, ui_queue, row_sent, pairs, keep_limit):
+    """断点续跑时把 CSV 中已有的历史结果回填到界面与操作集合
+    返回 (总条数, 各类别条数, 各类别 entry 列表)"""
+    n = 0
+    counts = {}
+    entries = {}
+    label_to_pi = {p.get("label"): i for i, p in enumerate(pairs or [])}
+    with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+        for row in _csv.reader(f):
+            if not row or len(row) < 3:
+                continue
+            kind = _STATUS_TO_KIND.get(row[1])
+            if kind is None:
+                continue
+            counts[kind] = counts.get(kind, 0) + 1
+            if row_sent.get(kind, 0) < UI_ROW_LIMIT:
+                row_sent[kind] = row_sent.get(kind, 0) + 1
+                note = row[10] if len(row) > 10 else ""
+                ui_queue.put((mode, "row", kind, f"bf:{row[0]}:{row[2]}",
+                              f"[{row[0]}] {row[2]}", note))
+            lst = entries.setdefault(kind, [])
+            if len(lst) < keep_limit:
+                lst.append({
+                    "pair": label_to_pi.get(row[0], 0),
+                    "label": row[0],
+                    "rel": row[2],
+                    "side_a": row[3] if len(row) > 3 else "",
+                    "side_b": row[4] if len(row) > 4 else "",
+                    "side_a_md5": row[5] if len(row) > 5 else "",
+                    "side_b_md5": row[6] if len(row) > 6 else "",
+                    "secondary": {},
+                })
+            n += 1
+    for k, c in counts.items():
+        ui_queue.put((mode, "row_count", k, c))
+    return n, counts, entries
+
+
 def compare_worker(mode: str,
                    stop_flag: threading.Event,
                    ui_queue: queue.Queue,
@@ -148,6 +192,30 @@ def compare_worker(mode: str,
         else:
             row_pending[kind] = p
 
+    # 若续跑但找不到历史 CSV, 无法回填历史结果, 改为完整重跑避免界面空白
+    if csv_append and not (csv_out and os.path.exists(csv_out)):
+        log("[断点] 未找到历史 CSV, 本次完整重跑")
+        csv_append = False
+        if store is not None:
+            try:
+                store.reset()
+                run_id = uuid.uuid4().hex
+                store.set_meta({"run_id": run_id})
+            except Exception:
+                pass
+
+    # 断点续跑: 先把 CSV 里已完成的记录回填到界面, 否则续跑时界面会空白
+    bf_counts = {}
+    bf_entries = {}
+    if csv_append and csv_out and os.path.exists(csv_out):
+        try:
+            n_bf, bf_counts, bf_entries = _backfill_from_csv(
+                csv_out, mode, ui_queue, row_sent, pairs, core.KEEP_LIMIT)
+            if n_bf:
+                log(f"[断点] 已回填历史结果 {n_bf} 条到界面与操作集合")
+        except Exception as e:
+            log(f"[断点] 回填历史结果失败(不影响本次对比): {e}")
+
     client = None
     need_ssh = mode != MODE_LOCAL_LOCAL
 
@@ -201,6 +269,17 @@ def compare_worker(mode: str,
             csv_append=csv_append,
         )
         report["run_id"] = run_id
+
+        # 合并断点回填的历史结果, 使界面计数与后续操作覆盖完整数据
+        if bf_counts:
+            rc = dict(report.get("counts") or {})
+            for _k, _c in bf_counts.items():
+                rc[_k] = rc.get(_k, 0) + _c
+            report["counts"] = rc
+        if bf_entries:
+            rent = report.setdefault("entries", {})
+            for _k, _lst in bf_entries.items():
+                rent[_k] = _lst + list(rent.get(_k) or [])
 
         # 冲出未满批的类别计数, 保证界面计数准确
         for k, n in list(row_pending.items()):
