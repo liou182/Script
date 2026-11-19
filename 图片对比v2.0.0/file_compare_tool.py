@@ -1089,14 +1089,6 @@ class ModeTab(ttk.Frame):
             messagebox.showerror("错误", "参数不合法")
             return
 
-        self._reset_tabs()
-        self.txt_log.delete("1.0", "end")
-        self.pb["value"] = 0
-        self.var_status.set("运行中...")
-        self.btn_start.configure(state="disabled")
-        self.btn_stop.configure(state="normal")
-        self.stop_flag.clear()
-
         os.makedirs(self.log_dir, exist_ok=True)
         csv_out = self.var_csv.get() if self.var_csv_enable.get() else ""
 
@@ -1141,6 +1133,15 @@ class ModeTab(ttk.Frame):
                         st.close()
             except Exception as e:
                 self._log(f"[断点] 读取历史会话失败, 本次重新开始: {e}")
+
+        # 所有 return 路径已走完, 现在才禁用按钮 + 重置界面
+        self._reset_tabs()
+        self.txt_log.delete("1.0", "end")
+        self.pb["value"] = 0
+        self.var_status.set("运行中...")
+        self.btn_start.configure(state="disabled")
+        self.btn_stop.configure(state="normal")
+        self.stop_flag.clear()
 
         self.thread = threading.Thread(
             target=compare_worker,
