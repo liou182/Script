@@ -9,3 +9,6 @@ target/
 # Python 缓存
 __pycache__/
 *.pyc
+
+# 超过 Gitee 单文件 100MB 上限的打包文件
+图片对比/图片对比工具.zip
