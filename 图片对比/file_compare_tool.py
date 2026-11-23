@@ -29,6 +29,8 @@ import uuid
 import posixpath
 import queue
 import re
+import time
+import json
 import threading
 import traceback
 import datetime
@@ -38,7 +40,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 import compare_dirs as core
-from session_store import SessionStore
+from session_store import SessionStore, ResultStore
 
 
 # ===========================================================================
@@ -115,9 +117,11 @@ _STATUS_TO_KIND = {
 }
 
 
-def _backfill_from_csv(path, mode, ui_queue, row_sent, pairs, keep_limit):
+def _backfill_from_csv(path, mode, ui_queue, row_sent, pairs, keep_limit,
+                       result_store=None):
     """断点续跑时把 CSV 中已有的历史结果回填到界面与操作集合
-    返回 (总条数, 各类别条数, 各类别 entry 列表)"""
+    返回 (总条数, 各类别条数, 各类别 entry 列表)
+    result_store 不为空时同时把历史记录导入结果明细库"""
     n = 0
     counts = {}
     entries = {}
@@ -135,19 +139,37 @@ def _backfill_from_csv(path, mode, ui_queue, row_sent, pairs, keep_limit):
                 note = row[10] if len(row) > 10 else ""
                 ui_queue.put((mode, "row", kind, f"bf:{row[0]}:{row[2]}",
                               f"[{row[0]}] {row[2]}", note))
+            entry = {
+                "pair": label_to_pi.get(row[0], 0),
+                "label": row[0],
+                "rel": row[2],
+                "side_a": row[3] if len(row) > 3 else "",
+                "side_b": row[4] if len(row) > 4 else "",
+                "side_a_md5": row[5] if len(row) > 5 else "",
+                "side_b_md5": row[6] if len(row) > 6 else "",
+                "secondary": {},
+                "error": "",
+            }
+            if result_store is not None:
+                method = row[7] if len(row) > 7 else ""
+                score = row[8] if len(row) > 8 else ""
+                sim = row[9] if len(row) > 9 else ""
+                note = row[10] if len(row) > 10 else ""
+                if method or score or sim or note:
+                    entry["secondary"] = {
+                        "method": method, "score": score,
+                        "similar": (sim == "YES"), "note": note,
+                    }
+                result_store.add(kind, entry)
             lst = entries.setdefault(kind, [])
             if len(lst) < keep_limit:
-                lst.append({
-                    "pair": label_to_pi.get(row[0], 0),
-                    "label": row[0],
-                    "rel": row[2],
-                    "side_a": row[3] if len(row) > 3 else "",
-                    "side_b": row[4] if len(row) > 4 else "",
-                    "side_a_md5": row[5] if len(row) > 5 else "",
-                    "side_b_md5": row[6] if len(row) > 6 else "",
-                    "secondary": {},
-                })
+                lst.append(entry)
             n += 1
+    if result_store is not None:
+        try:
+            result_store.flush()
+        except Exception:
+            pass
     for k, c in counts.items():
         ui_queue.put((mode, "row_count", k, c))
     return n, counts, entries
@@ -203,6 +225,7 @@ def compare_worker(mode: str,
     # 类别行推送限流: 表格只保留前 UI_ROW_LIMIT 行, 计数按批上报
     row_sent: Dict[str, int] = {}
     row_pending: Dict[str, int] = {}
+    last_count_flush = [0.0]
 
     def row_cb(kind, entry):
         sent = row_sent.get(kind, 0)
@@ -213,7 +236,10 @@ def compare_worker(mode: str,
                           f"[{entry['label']}] {entry['rel']}",
                           _fmt_detail(kind, entry)))
         p = row_pending.get(kind, 0) + 1
-        if p >= 500:
+        now = time.monotonic()
+        # 计数近似实时刷新: 每 20 条或每 0.2 秒上报一次, 避免"有行但计数还是 0"
+        if p >= 20 or now - last_count_flush[0] >= 0.2:
+            last_count_flush[0] = now
             row_pending[kind] = 0
             ui_queue.put((mode, "row_count", kind, p))
         else:
@@ -231,13 +257,62 @@ def compare_worker(mode: str,
             except Exception:
                 pass
 
+    # ---- 结果明细库: 全量持久化, 操作/导出不受内存 20W 上限限制 ----
+    result_store = None
+    result_path = ""
+    if session_path:
+        try:
+            result_path = (session_path[:-3] + "_results.db"
+                           if session_path.endswith(".db")
+                           else session_path + "_results.db")
+            result_store = ResultStore(result_path)
+            old_rid = store.get_meta("result_run_id") if store is not None else ""
+            if old_rid != run_id:
+                # 新一轮对比: 直接换掉旧明细库文件, 同时释放磁盘占用
+                try:
+                    result_store.close()
+                    for _sfx in ("", "-wal", "-shm"):
+                        try:
+                            os.remove(result_path + _sfx)
+                        except OSError:
+                            pass
+                    result_store = ResultStore(result_path)
+                except Exception:
+                    try:
+                        result_store.clear()
+                    except Exception:
+                        pass
+                if store is not None:
+                    store.set_meta({"result_run_id": run_id})
+            n_old = sum(result_store.counts().values())
+            if n_old:
+                log(f"[结果] 已加载历史明细 {n_old} 条(支持全量操作)")
+        except Exception as e:
+            log(f"[结果] 明细库不可用, 本次操作仍受内存上限限制: {e}")
+            result_store = None
+            result_path = ""
+
     # 断点续跑: 先把 CSV 里已完成的记录回填到界面, 否则续跑时界面会空白
     bf_counts = {}
     bf_entries = {}
     if csv_append and csv_out and os.path.exists(csv_out):
         try:
+            # 明细库记录数少于 CSV 时, 回填同时把缺失的历史记录导入明细库
+            import_store = None
+            if result_store is not None:
+                try:
+                    db_n = sum(result_store.counts().values())
+                    with open(csv_out, "rb") as _f:
+                        csv_lines = sum(1 for _ in _f)
+                    # 注释/表头行数 ≈ 5 + 目录对数
+                    data_lines = max(0, csv_lines - (5 + len(pairs)))
+                    if db_n < data_lines:
+                        import_store = result_store
+                except Exception:
+                    import_store = None
             n_bf, bf_counts, bf_entries = _backfill_from_csv(
-                csv_out, mode, ui_queue, row_sent, pairs, core.KEEP_LIMIT)
+                csv_out, mode, ui_queue, row_sent, pairs, core.KEEP_LIMIT,
+                import_store)
             if n_bf:
                 log(f"[断点] 已回填历史结果 {n_bf} 条到界面与操作集合")
         except Exception as e:
@@ -294,8 +369,10 @@ def compare_worker(mode: str,
             external_mode=external_mode,
             session=store,
             csv_append=csv_append,
+            result_store=result_store,
         )
         report["run_id"] = run_id
+        report["result_db"] = result_path
 
         # 合并断点回填的历史结果, 使界面计数与后续操作覆盖完整数据
         if bf_counts:
@@ -330,13 +407,15 @@ def compare_worker(mode: str,
             info = (report.get("duplicates") or {}).get(scope) or {}
             if info:
                 log(f"{name} 跨目录重复: {info.get('total', 0)} 条"
-                    + (" (明细超限)" if info.get("truncated") else ""))
+                    + (" (界面仅展示前20万,导出含全量)"
+                       if info.get("truncated") else ""))
 
         if report.get("csv_path"):
             log(f"[CSV] {report['csv_path']}")
         if report.get("truncated"):
-            log(f"[注意] {report['truncated']} 超内存上限 "
-                f"{report.get('keep_limit')},界面仅前 {UI_ROW_LIMIT} 行")
+            log(f"[注意] {report['truncated']} 超内存保留上限 "
+                f"{report.get('keep_limit')} 条(界面仅前 {UI_ROW_LIMIT} 行); "
+                f"文件操作与「导出本页」已改用结果明细库, 数量不受限")
 
         ui_queue.put((mode, "done", True, report))
 
@@ -354,6 +433,11 @@ def compare_worker(mode: str,
             try:
                 client.close()
                 log("SSH 已关闭.")
+            except Exception:
+                pass
+        if result_store is not None:
+            try:
+                result_store.close()
             except Exception:
                 pass
 
@@ -428,16 +512,29 @@ def op_worker(mode: str,
         # 简化: 取第一个 pair 的 side_type 作为默认
         return report.get("pairs", [{}])[0]
 
+    res = None
+    res_path = (report or {}).get("result_db") or ""
+    if res_path and os.path.exists(res_path):
+        try:
+            res = ResultStore(res_path)
+        except Exception as e:
+            log(f"[结果] 明细库打开失败, 退回内存结果(受20W上限): {e}")
+            res = None
+
     try:
-        items = collect_entries(report, kinds, side)
-        if not items:
+        # 优先使用结果明细库: 不受内存保留上限, 可操作全部结果
+        items = [] if res is not None else collect_entries(report, kinds, side)
+        total_items = (res.count(kinds, side) if res is not None
+                       else len(items))
+        if not total_items:
             log("所选类别/侧面没有可操作文件.")
             ui_queue.put((mode, "op_done", True))
             return
 
-        log(f"[1/2] {action} {len(items)} 个 side {side.upper()} 文件")
+        log(f"[1/2] {action} {total_items} 个 side {side.upper()} 文件")
         for k in kinds:
-            n = sum(1 for it in items if it[3] == k)
+            n = (res.count([k], side) if res is not None
+                 else sum(1 for it in items if it[3] == k))
             log(f"      {k}: {n}")
         if action == "move":
             log(f"      归档根: {archive_root}")
@@ -478,20 +575,15 @@ def op_worker(mode: str,
         else:
             log("[2/2] 目标侧是本地,无需 SSH")
 
-        # ---- O(1) 类别索引, 避免逐项全量扫描(O(N^2)) ----
-        kind_of: Dict[str, str] = {}
-        for _rel, _src, _label, _kind in items:
-            kind_of[_src] = _kind
-
         # ---- 任务持久化: 支持断点续操作 ----
         store = None
         try:
             import hashlib as _hl
-            _h = _hl.md5()
-            for _rel, _src, _label, _kind in items:
-                _h.update(_src.encode("utf-8", errors="surrogateescape"))
-            ikey = _h.hexdigest()[:16]
             rid = (report or {}).get("run_id") or "norun"
+            # 批次标识与结果条数无关, 只由轮次/动作/目标侧/类别决定
+            ikey = _hl.md5("|".join([
+                rid, action, side, archive_root or "", ",".join(sorted(kinds)),
+            ]).encode("utf-8", errors="surrogateescape")).hexdigest()[:16]
             ops_path = os.path.join(
                 log_dir, "ops",
                 f"tasks_{mode}_{action}_{_dirs_tag(report.get('pairs'), archive_root)}"
@@ -505,34 +597,56 @@ def op_worker(mode: str,
                 except OSError:
                     ops_path = _old_ops
             store = SessionStore(ops_path, meta={
-                "mode": mode, "action": action, "count": len(items)})
+                "mode": mode, "action": action, "count": total_items})
             stats = store.task_stats()
             if (stats.get("done") and not stats.get("failed")
                     and store.pending_count(action) == 0):
-                log(f"[断点] 该批 {len(items)} 项已全部执行完成, 无需重复操作")
+                log(f"[断点] 该批 {total_items} 项已全部执行完成, 无需重复操作")
                 log("[提示] 如需重新执行, 请在重新对比时选择「重新开始」")
                 ui_queue.put((mode, "op_done", True))
                 return
-            if action == "move":
-                task_rows = [
-                    (rel, src,
-                     (posixpath.join(archive_root, rel) if target_is_remote
-                      else os.path.join(archive_root, rel.replace("/", os.sep))),
-                     k)
-                    for rel, src, _l, k in items]
-            else:
-                task_rows = [(rel, src, "", k) for rel, src, _l, k in items]
-            store.add_tasks(task_rows, action)
+
+            def _task_rows():
+                source = (res.iter_items(kinds, side) if res is not None
+                          else ((rel, src, label, k)
+                                for rel, src, label, k in items))
+                for rel, src, _label, k in source:
+                    if action == "move":
+                        dst = (posixpath.join(archive_root, rel)
+                               if target_is_remote
+                               else os.path.join(archive_root,
+                                                 rel.replace("/", os.sep)))
+                    else:
+                        dst = ""
+                    yield (rel, src, dst, k)
+
+            buf = []
+            prepared = 0
+            for row in _task_rows():
+                buf.append(row)
+                prepared += 1
+                if len(buf) >= 5000:
+                    store.add_tasks(buf, action)
+                    buf = []
+                    if prepared % 100000 == 0:
+                        log(f"  … 已生成任务 {prepared}/{total_items}")
+                        ui_queue.put((mode, "op_progress", 0,
+                                      f"已生成任务 {prepared}/{total_items}"))
+            if buf:
+                store.add_tasks(buf, action)
             requeued = store.requeue_failed(action)
             pn = store.pending_count(action)
-            log(f"[任务] 共 {len(items)} 项, 待执行 {pn} 项"
-                + ("" if pn == len(items) else " (含上次未完成部分)"))
+            log(f"[任务] 共 {total_items} 项, 待执行 {pn} 项"
+                + ("" if pn == total_items else " (含上次未完成部分)"))
             if requeued:
                 log(f"[重试] {requeued} 项上次失败/跳过的任务已重置为待执行")
         except Exception as e:
             log(f"[断点] 任务库不可用, 本次一次性执行: {e}")
             store = None
 
+        # 实际待执行数量(任务库按 src 去重, 可能少于结果条数)
+        run_total = (store.pending_count(action) if store is not None
+                     else total_items)
         BATCH = 5000
         total_ok = 0
         total_fail = 0
@@ -566,14 +680,14 @@ def op_worker(mode: str,
                     for r in rows:
                         if r[2] in ok_paths:
                             ok_ids.append(r[0])
-                            audit(kind_of.get(r[2], ""), r[2], "", True)
+                            audit(r[4] or "", r[2], "", True)
                             if shown < 500:
                                 log(f"  ✓ 删除 {r[2]}")
                                 shown += 1
                         else:
                             fail_ids.append(r[0])
                             msg = fail_map.get(r[2], f"{r[2]}  删除失败")
-                            audit(kind_of.get(r[2], ""), r[2], "", False, msg)
+                            audit(r[4] or "", r[2], "", False, msg)
                             if shown < 500:
                                 log(f"  ✗ {msg}")
                                 shown += 1
@@ -599,14 +713,14 @@ def op_worker(mode: str,
                     for r in rows:
                         if r[2] in ok_map:
                             ok_ids.append(r[0])
-                            audit(kind_of.get(r[2], ""), r[2], ok_map[r[2]], True)
+                            audit(r[4] or "", r[2], ok_map[r[2]], True)
                             if shown < 500:
                                 log(f"  ✓ {r[2]} -> {ok_map[r[2]]}")
                                 shown += 1
                         else:
                             fail_ids.append(r[0])
                             msg = fail_map.get(r[2], f"mv {r[2]} 失败")
-                            audit(kind_of.get(r[2], ""), r[2], "", False, msg)
+                            audit(r[4] or "", r[2], "", False, msg)
                             if shown < 500:
                                 log(f"  ✗ {msg}")
                                 shown += 1
@@ -617,12 +731,12 @@ def op_worker(mode: str,
                         store.mark_tasks(fail_ids, "failed")
 
                 done_n += len(rows)
-                pct = int(100 * done_n / max(1, len(items)))
+                pct = int(100 * done_n / max(1, run_total))
                 ui_queue.put((mode, "op_progress", pct,
-                              f"已处理 {done_n}/{len(items)} "
+                              f"已处理 {done_n}/{run_total} "
                               f"(成功 {total_ok} / 失败 {total_fail})"))
                 if done_n % 50000 == 0:
-                    log(f"  … 进度 {done_n}/{len(items)} "
+                    log(f"  … 进度 {done_n}/{run_total} "
                         f"(成功 {total_ok} / 失败 {total_fail})")
 
             audit_flush()
@@ -636,6 +750,11 @@ def op_worker(mode: str,
             if store is not None:
                 try:
                     store.close()
+                except Exception:
+                    pass
+            if res is not None:
+                try:
+                    res.close()
                 except Exception:
                     pass
             if client:
@@ -655,6 +774,11 @@ def op_worker(mode: str,
             csv_f.close()
         except Exception:
             pass
+        if res is not None:
+            try:
+                res.close()
+            except Exception:
+                pass
 
 
 # ===========================================================================
@@ -1218,28 +1342,53 @@ class ModeTab(ttk.Frame):
                 items.append((e["rel"], src, e["label"], k))
         return items, kinds
 
+    def _open_result_store(self):
+        """打开本轮对比的结果明细库(全量, 不受内存上限)"""
+        p = (self.last_report or {}).get("result_db") or ""
+        if p and os.path.exists(p):
+            try:
+                return ResultStore(p)
+            except Exception as e:
+                self._log(f"[结果] 明细库打开失败, 使用内存结果: {e}")
+        return None
+
     def _preview(self):
         if not self.last_report:
             messagebox.showwarning("无数据", "请先对比")
             return
-        items, kinds = self._collect_op_items()
-        if not items:
+        side = self.var_side.get()
+        kinds = [k for k, v in self.op_vars.items() if v.get()]
+        res = self._open_result_store()
+        try:
+            if res is not None:
+                total = res.count(kinds, side)
+                head = res.head_items(kinds, side, 60)
+                per_kind = [(k, res.count([k], side)) for k in kinds]
+            else:
+                items, _kinds = self._collect_op_items()
+                total = len(items)
+                head = items[:60]
+                per_kind = [(k, sum(1 for it in items if it[3] == k))
+                            for k in kinds]
+        finally:
+            if res is not None:
+                res.close()
+        if not total:
             messagebox.showinfo("空", "所选类别/侧面无文件")
             return
         act = self.var_action.get()
         lines = [f"模式: {self.mode}", f"动作: {'删除' if act=='delete' else '剪切'}",
-                 f"目标侧: side {self.var_side.get().upper()}",
-                 f"文件数: {len(items)}"]
-        for k in kinds:
-            n = sum(1 for it in items if it[3] == k)
+                 f"目标侧: side {side.upper()}",
+                 f"文件数: {total}"]
+        for k, n in per_kind:
             lines.append(f"      {k}: {n}")
         if act == "move":
             lines.append(f"归档根: {self.var_archive.get()}")
         lines.append("-" * 50)
-        for rel, src, label, k in items[:60]:
+        for rel, src, label, k in head:
             lines.append(f"  [{k}][{label}] {src}")
-        if len(items) > 60:
-            lines.append(f"  ... 还有 {len(items) - 60} 个")
+        if total > len(head):
+            lines.append(f"  ... 还有 {total - len(head)} 个")
 
         top = tk.Toplevel(self)
         top.title("操作预览")
@@ -1256,8 +1405,16 @@ class ModeTab(ttk.Frame):
         if not self.last_report:
             messagebox.showwarning("无数据", "请先对比")
             return
-        items, kinds = self._collect_op_items()
-        if not items:
+        side = self.var_side.get()
+        kinds = [k for k, v in self.op_vars.items() if v.get()]
+        res = self._open_result_store()
+        try:
+            total = (res.count(kinds, side) if res is not None
+                     else len(self._collect_op_items()[0]))
+        finally:
+            if res is not None:
+                res.close()
+        if not total:
             messagebox.showinfo("空", "所选类别/侧面无文件")
             return
         act = self.var_action.get()
@@ -1268,7 +1425,6 @@ class ModeTab(ttk.Frame):
 
         login = {}
         # 判断目标侧是否需要 SSH
-        side = self.var_side.get()
         target_need_ssh = False
         for p in (self.last_report.get("pairs") or []):
             st = p.get("side_a_type" if side == "a" else "side_b_type")
@@ -1284,7 +1440,7 @@ class ModeTab(ttk.Frame):
 
         if not messagebox.askyesno(
                 "⚠ 危险操作",
-                f"side {side.upper()} 的 {len(items)} 个文件\n"
+                f"side {side.upper()} 的 {total} 个文件\n"
                 f"将{'永久删除' if act=='delete' else '剪切到归档'}!\n\n"
                 f"动作: {'删除' if act=='delete' else '剪切'}\n"
                 f"类别: {kinds}\n"
@@ -1333,15 +1489,54 @@ class ModeTab(ttk.Frame):
                 filetypes=[("CSV", "*.csv")])
             if not path:
                 return
+            res = self._open_result_store()
             try:
-                n = core.export_duplicates_csv(self.last_report, scope, path)
+                if res is not None and res.dup_total(scope):
+                    # 从结果明细库导出全量重复路径(不受内存 200000 条上限)
+                    n = 0
+                    db_total = res.dup_total(scope)
+                    with open(path, "w", newline="",
+                              encoding="utf-8-sig") as f:
+                        w = _csv.writer(f)
+                        w.writerow([
+                            f"# duplicate paths (side {scope.upper()}) "
+                            f"generated at "
+                            f"{datetime.datetime.now().isoformat(timespec='seconds')}"])
+                        w.writerow([
+                            f"# total rel_paths: {db_total}, "
+                            f"listed rel_paths: {db_total}, truncated: False"])
+                        for p in self.last_report.get("pairs", []):
+                            w.writerow([
+                                f"# pair [{p['label']}] {p['side_a_dir']} "
+                                f"<-> {p['side_b_dir']}"])
+                        w.writerow([])
+                        w.writerow(["scope", "rel_path", "occurrences",
+                                    "pair_label", "full_path"])
+                        for rel, occ, labels_j, paths_j in res.iter_dups(scope):
+                            labels = json.loads(labels_j or "[]")
+                            paths = json.loads(paths_j or "[]")
+                            for i, fp in enumerate(paths):
+                                w.writerow([
+                                    scope, rel, occ,
+                                    labels[i] if i < len(labels) else "", fp])
+                                n += 1
+                else:
+                    n = core.export_duplicates_csv(
+                        self.last_report, scope, path)
                 self._log(f"[导出] {k}: {n} 条 -> {path}")
             except Exception as e:
                 messagebox.showerror("失败", str(e))
+            finally:
+                if res is not None:
+                    res.close()
             return
 
+        res = self._open_result_store()
+        db_total = res.counts().get(k, 0) if res is not None else 0
         entries = self.last_report.get("entries", {}).get(k) or []
-        if not entries:
+        if not db_total and not entries:
+            if res is not None:
+                res.close()
             messagebox.showinfo("空", "该页无记录")
             return
         path = filedialog.asksaveasfilename(
@@ -1349,16 +1544,47 @@ class ModeTab(ttk.Frame):
             initialfile=f"{self.mode}_{k}.csv",
             filetypes=[("CSV", "*.csv")])
         if not path:
+            if res is not None:
+                res.close()
             return
         try:
-            n = core.export_entries_csv(self.last_report, [k], path)
-            extra = ""
-            if k in (self.last_report.get("truncated") or []):
-                extra = f" (完整见 {self.last_report.get('csv_path', '')})"
+            if res is not None:
+                # 从结果明细库导出全量(不受内存 20W 上限)
+                n = 0
+                with open(path, "w", newline="", encoding="utf-8-sig") as f:
+                    w = _csv.writer(f)
+                    w.writerow([
+                        f"# compare_dirs report generated at "
+                        f"{datetime.datetime.now().isoformat(timespec='seconds')}"]
+                    )
+                    w.writerow([
+                        f"# similarity_threshold: "
+                        f"{self.last_report.get('threshold', '')}%"])
+                    w.writerow([f"# kinds: {k}"])
+                    for p in self.last_report.get("pairs", []):
+                        w.writerow([
+                            f"# pair [{p['label']}] ({p['side_type']}) "
+                            f"{p['side_a_dir']} <-> {p['side_b_dir']}"])
+                    w.writerow([])
+                    w.writerow(core.CSV_HEADER)
+                    status = core._STATUS_BY_KIND.get(k, k.upper())
+                    for r in res.iter_rows(k):
+                        w.writerow([r[0], status, r[1], r[2], r[3],
+                                    r[4], r[5], r[6], r[7], r[8], r[9]])
+                        n += 1
+                extra = ""
+            else:
+                n = core.export_entries_csv(self.last_report, [k], path)
+                extra = ""
+                if k in (self.last_report.get("truncated") or []):
+                    extra = f" (完整见 {self.last_report.get('csv_path', '')})"
             messagebox.showinfo("已导出", f"{n} 条{extra} ->\n{path}")
             self._log(f"[导出] {k}: {n} 条 -> {path}")
         except Exception as e:
             messagebox.showerror("失败", str(e))
+        finally:
+            if res is not None:
+                res.close()
 
     # ---------- 日志 ----------
     def _log(self, msg):
@@ -1432,105 +1658,119 @@ class FileCompareApp(tk.Tk):
         except Exception:
             pass
 
+    def _handle_msg(self, msg):
+        mode = msg[0]
+        rest = msg[1:]
+        t = self.tabs.get(mode)
+        if t is None:
+            return
+        kind = rest[0]
+
+        if kind == "log":
+            t._log(rest[1])
+
+        elif kind == "progress":
+            t.pb["value"] = rest[1]
+            if len(rest) > 2:
+                t.var_status.set(rest[2])
+
+        elif kind == "row":
+            _, k, uid, disp, det = rest
+            tr = t.trees[k]
+            if t.tab_rows[k] < UI_ROW_LIMIT and not tr.exists(uid):
+                tr.insert("", "end", iid=uid, text=disp,
+                          values=(det,), tags=(k,))
+                t.tab_rows[k] += 1
+            elif t.tab_rows[k] >= UI_ROW_LIMIT and k not in t.limit_warned:
+                t.limit_warned.add(k)
+                t._log(f"[提示] {TAB_FULL_TITLE[k]} 超 {UI_ROW_LIMIT} 行,完整看 CSV")
+
+        elif kind == "row_count":
+            # 计数按批上报, 避免大结果集逐条推送压垮界面
+            _, k, n = rest
+            t.tab_count[k] += n
+            t._update_count_label(k)
+
+        elif kind == "done":
+            ok = rest[1]
+            t.btn_start.configure(state="normal")
+            t.btn_stop.configure(state="disabled")
+            t.var_status.set("完成 ✓" if ok else "失败 ✗")
+            t.pb["value"] = 100 if ok else t.pb["value"]
+            if ok and len(rest) > 2 and isinstance(rest[2], dict):
+                t.last_report = rest[2]
+                counts = t.last_report.get("counts", {})
+                # 用最终统计强制校准各页签计数, 避免批量上报遗漏导致计数不准
+                for k, _t, _c in RESULT_TABS:
+                    if k in DUP_SCOPES:
+                        continue
+                    t.tab_count[k] = counts.get(k, 0)
+                    t._update_count_label(k)
+                for k in ("matched", "similar", "differs"):
+                    if k in t.op_btns:
+                        t.op_btns[k].configure(
+                            text=f"{t.op_btns[k].cget('text').rsplit(' (',1)[0]} "
+                                 f"({counts.get(k, 0)})")
+                # dup tabs
+                for dup_k, scope in DUP_SCOPES.items():
+                    info = (t.last_report.get("duplicates") or {}).get(scope) or {}
+                    tr = t.trees.get(dup_k)
+                    if tr is None:
+                        continue
+                    for it in tr.get_children():
+                        tr.delete(it)
+                    shown = 0
+                    for e in (info.get("entries") or [])[:UI_ROW_LIMIT]:
+                        labels = e.get("labels") or []
+                        detail = (f"{len(e['paths'])} 处: "
+                                  + " | ".join(f"[{lab}] {p}"
+                                               for lab, p in zip(labels, e["paths"])))
+                        uid = f"{dup_k}:{e['rel']}"
+                        tr.insert("", "end", iid=uid, text=e["rel"],
+                                  values=(detail,), tags=(dup_k,))
+                        shown += 1
+                    t.tab_count[dup_k] = info.get("total", 0)
+                    t.tab_rows[dup_k] = shown
+                    t._update_count_label(dup_k)
+
+                t.var_op_status.set("对比完成,可执行文件操作")
+                t.btn_run.configure(state="normal")
+                t.btn_preview.configure(state="normal")
+                t._log("[提示] 结果已缓存")
+            elif not ok:
+                messagebox.showerror("失败", str(rest[2])[:600] if len(rest) > 2 else "")
+
+        elif kind == "op_log":
+            ts = datetime.datetime.now().strftime("%H:%M:%S")
+            t.txt_op_log.insert("end", f"[{ts}] {rest[1]}\n")
+            t.txt_op_log.see("end")
+
+        elif kind == "op_progress":
+            t.pb_op["value"] = rest[1]
+            if len(rest) > 2:
+                t.var_op_status.set(rest[2])
+
+        elif kind == "op_done":
+            ok = rest[1]
+            t.btn_run.configure(state="normal")
+            t.btn_preview.configure(state="normal")
+            t.btn_op_stop.configure(state="disabled")
+            t.var_op_status.set("操作完成 ✓" if ok else "操作失败 ✗")
+
     def _drain(self):
         try:
             while True:
-                msg = self.queue.get_nowait()
-                mode = msg[0]
-                rest = msg[1:]
-                t = self.tabs.get(mode)
-                if t is None:
-                    continue
-                kind = rest[0]
-
-                if kind == "log":
-                    t._log(rest[1])
-
-                elif kind == "progress":
-                    t.pb["value"] = rest[1]
-                    if len(rest) > 2:
-                        t.var_status.set(rest[2])
-
-                elif kind == "row":
-                    _, k, uid, disp, det = rest
-                    tr = t.trees[k]
-                    if t.tab_rows[k] < UI_ROW_LIMIT and not tr.exists(uid):
-                        tr.insert("", "end", iid=uid, text=disp,
-                                  values=(det,), tags=(k,))
-                        t.tab_rows[k] += 1
-                    elif t.tab_rows[k] >= UI_ROW_LIMIT and k not in t.limit_warned:
-                        t.limit_warned.add(k)
-                        t._log(f"[提示] {TAB_FULL_TITLE[k]} 超 {UI_ROW_LIMIT} 行,完整看 CSV")
-
-                elif kind == "row_count":
-                    # 计数按批上报, 避免大结果集逐条推送压垮界面
-                    _, k, n = rest
-                    t.tab_count[k] += n
-                    t._update_count_label(k)
-
-                elif kind == "done":
-                    ok = rest[1]
-                    t.btn_start.configure(state="normal")
-                    t.btn_stop.configure(state="disabled")
-                    t.var_status.set("完成 ✓" if ok else "失败 ✗")
-                    t.pb["value"] = 100 if ok else t.pb["value"]
-                    if ok and len(rest) > 2 and isinstance(rest[2], dict):
-                        t.last_report = rest[2]
-                        counts = t.last_report.get("counts", {})
-                        for k in ("matched", "similar", "differs"):
-                            if k in t.op_btns:
-                                t.op_btns[k].configure(
-                                    text=f"{t.op_btns[k].cget('text').rsplit(' (',1)[0]} "
-                                         f"({counts.get(k, 0)})")
-                        # dup tabs
-                        for dup_k, scope in DUP_SCOPES.items():
-                            info = (t.last_report.get("duplicates") or {}).get(scope) or {}
-                            tr = t.trees.get(dup_k)
-                            if tr is None:
-                                continue
-                            for it in tr.get_children():
-                                tr.delete(it)
-                            shown = 0
-                            for e in (info.get("entries") or [])[:UI_ROW_LIMIT]:
-                                labels = e.get("labels") or []
-                                detail = (f"{len(e['paths'])} 处: "
-                                          + " | ".join(f"[{lab}] {p}"
-                                                       for lab, p in zip(labels, e["paths"])))
-                                uid = f"{dup_k}:{e['rel']}"
-                                tr.insert("", "end", iid=uid, text=e["rel"],
-                                          values=(detail,), tags=(dup_k,))
-                                shown += 1
-                            t.tab_count[dup_k] = info.get("total", 0)
-                            t.tab_rows[dup_k] = shown
-                            t._update_count_label(dup_k)
-
-                        t.var_op_status.set("对比完成,可执行文件操作")
-                        t.btn_run.configure(state="normal")
-                        t.btn_preview.configure(state="normal")
-                        t._log("[提示] 结果已缓存")
-                    elif not ok:
-                        messagebox.showerror("失败", str(rest[2])[:600] if len(rest) > 2 else "")
-
-                elif kind == "op_log":
-                    ts = datetime.datetime.now().strftime("%H:%M:%S")
-                    t.txt_op_log.insert("end", f"[{ts}] {rest[1]}\n")
-                    t.txt_op_log.see("end")
-
-                elif kind == "op_progress":
-                    t.pb_op["value"] = rest[1]
-                    if len(rest) > 2:
-                        t.var_op_status.set(rest[2])
-
-                elif kind == "op_done":
-                    ok = rest[1]
-                    t.btn_run.configure(state="normal")
-                    t.btn_preview.configure(state="normal")
-                    t.btn_op_stop.configure(state="disabled")
-                    t.var_op_status.set("操作完成 ✓" if ok else "操作失败 ✗")
-
-        except queue.Empty:
-            pass
-        self.after(100, self._drain)
+                try:
+                    msg = self.queue.get_nowait()
+                except queue.Empty:
+                    break
+                # 单条消息异常不能中断后续消息处理, 否则计数/日志会整体停更
+                try:
+                    self._handle_msg(msg)
+                except Exception:
+                    traceback.print_exc()
+        finally:
+            self.after(100, self._drain)
 
 
 # ===========================================================================

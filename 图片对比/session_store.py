@@ -10,6 +10,7 @@
 只依赖 Python 标准库 sqlite3。
 """
 import os
+import json
 import zlib
 import sqlite3
 import threading
@@ -156,16 +157,12 @@ class SessionStore:
                 dst = ""
             rows.append((rel, src, dst or "", kind, action, "pending", now))
         with self._lock:
-            before = self._conn.execute(
-                "SELECT COUNT(*) FROM tasks").fetchone()[0]
-            self._conn.executemany(
+            cur = self._conn.executemany(
                 "INSERT OR IGNORE INTO tasks"
                 "(rel, src, dst, kind, action, status, updated_at) "
                 "VALUES(?,?,?,?,?,?,?)", rows)
             self._conn.commit()
-            after = self._conn.execute(
-                "SELECT COUNT(*) FROM tasks").fetchone()[0]
-        return after - before
+        return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
 
     def pending_count(self, action=None) -> int:
         if action:
@@ -235,6 +232,212 @@ class SessionStore:
     def close(self) -> None:
         try:
             self.flush_done()
+        finally:
+            try:
+                self._conn.commit()
+            finally:
+                self._conn.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+        return False
+
+
+# ===========================================================================
+# 结果明细库: 全量保存对比结果, 使文件操作/导出不受内存保留上限影响
+# ===========================================================================
+
+_RESULT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS results (
+    id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind   TEXT NOT NULL,
+    pair   INTEGER NOT NULL,
+    label  TEXT,
+    rel    TEXT NOT NULL,
+    side_a TEXT,
+    side_b TEXT,
+    md5_a  TEXT,
+    md5_b  TEXT,
+    method TEXT,
+    score  TEXT,
+    sim    TEXT,
+    note   TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_result_key ON results(pair, rel);
+CREATE INDEX IF NOT EXISTS idx_result_kind ON results(kind, id);
+CREATE TABLE IF NOT EXISTS dup_paths (
+    scope       TEXT NOT NULL,
+    rel         TEXT NOT NULL,
+    occurrences INTEGER,
+    labels      TEXT,
+    paths       TEXT,
+    PRIMARY KEY (scope, rel)
+) WITHOUT ROWID;
+"""
+
+
+class ResultStore:
+    """一个对比轮次对应一个 .db 文件, 逐条持久化全部结果明细"""
+
+    def __init__(self, path: str):
+        self.path = path
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(path, check_same_thread=False)
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.executescript(_RESULT_SCHEMA)
+        self._conn.commit()
+        self._buf = []
+        self._dup_buf = []
+
+    def add(self, kind: str, entry: dict) -> None:
+        sec = entry.get("secondary") or {}
+        if sec:
+            sim = "YES" if sec.get("similar") else "NO"
+            method = sec.get("method", "")
+            score = str(sec.get("score", ""))
+            note = sec.get("note", "")
+        else:
+            sim, method, score = "", "", ""
+            note = entry.get("error", "")
+        self._buf.append((
+            kind, int(entry.get("pair", 0)), entry.get("label", ""),
+            entry.get("rel", ""), entry.get("side_a", ""),
+            entry.get("side_b", ""), entry.get("side_a_md5", ""),
+            entry.get("side_b_md5", ""), method, score, sim, note))
+        if len(self._buf) >= 2000:
+            self.flush()
+
+    def flush(self) -> None:
+        if self._buf:
+            buf, self._buf = self._buf, []
+            with self._lock:
+                self._conn.executemany(
+                    "INSERT OR REPLACE INTO results"
+                    "(kind, pair, label, rel, side_a, side_b, md5_a, md5_b, "
+                    "method, score, sim, note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    buf)
+                self._conn.commit()
+        self.flush_dups()
+
+    def add_dup(self, scope: str, entry: dict) -> None:
+        """跨目录重复路径明细: 全量落盘, 导出不受内存上限"""
+        self._dup_buf.append((
+            scope, entry.get("rel", ""), len(entry.get("paths") or []),
+            json.dumps(entry.get("labels") or [], ensure_ascii=False),
+            json.dumps(entry.get("paths") or [], ensure_ascii=False)))
+        if len(self._dup_buf) >= 2000:
+            self.flush_dups()
+
+    def flush_dups(self) -> None:
+        if not self._dup_buf:
+            return
+        buf, self._dup_buf = self._dup_buf, []
+        with self._lock:
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO dup_paths"
+                "(scope, rel, occurrences, labels, paths) VALUES(?,?,?,?,?)",
+                buf)
+            self._conn.commit()
+
+    def dup_total(self, scope: str) -> int:
+        return self._conn.execute(
+            "SELECT COUNT(*) FROM dup_paths WHERE scope=?",
+            (scope,)).fetchone()[0]
+
+    def iter_dups(self, scope: str, batch: int = 5000):
+        """流式产出 (rel, occurrences, labels_json, paths_json)"""
+        last = ""
+        while True:
+            rows = self._conn.execute(
+                "SELECT rel, occurrences, labels, paths FROM dup_paths "
+                "WHERE scope=? AND rel>? ORDER BY rel LIMIT ?",
+                (scope, last, batch)).fetchall()
+            if not rows:
+                return
+            for r in rows:
+                yield tuple(r)
+            last = rows[-1][0]
+
+    def clear(self) -> None:
+        """清空结果(同一会话重新开始新的一轮对比时)"""
+        self._buf.clear()
+        self._dup_buf.clear()
+        with self._lock:
+            self._conn.execute("DELETE FROM results")
+            self._conn.execute("DELETE FROM dup_paths")
+            self._conn.commit()
+
+    def counts(self) -> dict:
+        return {k: c for k, c in self._conn.execute(
+            "SELECT kind, COUNT(*) FROM results GROUP BY kind")}
+
+    def count(self, kinds, side: str = "a") -> int:
+        kinds = list(kinds or [])
+        if not kinds:
+            return 0
+        col = "side_a" if side == "a" else "side_b"
+        ph = ",".join("?" * len(kinds))
+        return self._conn.execute(
+            f"SELECT COUNT(*) FROM results WHERE kind IN ({ph}) "
+            f"AND {col}<>''", tuple(kinds)).fetchone()[0]
+
+    def iter_items(self, kinds, side: str = "a", batch: int = 5000):
+        """流式产出 (rel, src, label, kind), 供生成操作任务使用"""
+        kinds = list(kinds or [])
+        if not kinds:
+            return
+        col = "side_a" if side == "a" else "side_b"
+        ph = ",".join("?" * len(kinds))
+        last = 0
+        while True:
+            rows = self._conn.execute(
+                f"SELECT id, rel, {col}, label, kind FROM results "
+                f"WHERE kind IN ({ph}) AND id>? AND {col}<>'' "
+                f"ORDER BY id LIMIT ?", (*kinds, last, batch)).fetchall()
+            if not rows:
+                return
+            for r in rows:
+                yield (r[1], r[2], r[3], r[4])
+            last = rows[-1][0]
+
+    def head_items(self, kinds, side: str = "a", limit: int = 60):
+        """取前若干条(rel, src, label, kind), 用于操作预览"""
+        kinds = list(kinds or [])
+        if not kinds:
+            return []
+        col = "side_a" if side == "a" else "side_b"
+        ph = ",".join("?" * len(kinds))
+        rows = self._conn.execute(
+            f"SELECT rel, {col}, label, kind FROM results "
+            f"WHERE kind IN ({ph}) AND {col}<>'' ORDER BY id LIMIT ?",
+            (*kinds, int(limit))).fetchall()
+        return [tuple(r) for r in rows]
+
+    def iter_rows(self, kind: str, batch: int = 5000):
+        """流式产出某类别的完整明细(与全局 CSV 列一致)"""
+        last = 0
+        while True:
+            rows = self._conn.execute(
+                "SELECT id, label, rel, side_a, side_b, md5_a, md5_b, "
+                "method, score, sim, note FROM results "
+                "WHERE kind=? AND id>? ORDER BY id LIMIT ?",
+                (kind, last, batch)).fetchall()
+            if not rows:
+                return
+            for r in rows:
+                yield r[1:]
+            last = rows[-1][0]
+
+    def close(self) -> None:
+        try:
+            self.flush()
         finally:
             try:
                 self._conn.commit()

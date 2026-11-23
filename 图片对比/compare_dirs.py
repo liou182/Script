@@ -19,7 +19,6 @@
 """
 
 import os
-import io
 import re
 import sys
 import csv
@@ -32,6 +31,7 @@ import itertools
 import tempfile
 import posixpath
 import hashlib
+import codecs
 import zlib
 import argparse
 import datetime
@@ -45,14 +45,38 @@ from typing import Dict, Tuple, List, Optional, Callable
 # ---------------------------------------------------------------------------
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff"}
-MAX_SECONDARY_BYTES = 16 * 1024 * 1024   # 文本/二进制二次比对读取上限
-IMAGE_MAX_BYTES = 128 * 1024 * 1024      # 图片二次比对读取上限(大图需完整解码才能算 dHash)
-TEXT_COMPARE_CHARS = 30000               # 文本相似度最多比对的字符数
+# 二次比对: 全量读取文件内容, 不设字节/字符上限
 KEEP_LIMIT = 200000                      # 每类结果内存最多保留条数
+MEM_BUDGET_BYTES = 512 * 1024 * 1024     # 二次比对全局内存预算(并发叠加保护)
+TEXT_EXACT_CHARS = 60000                 # 小文本用精确 difflib 的阈值
+
+
+class _MemGate:
+    """加权内存预算闸门: 大文件比对按预计占用申请额度, 避免多线程叠加崩溃"""
+
+    def __init__(self, budget: int):
+        self.budget = max(1, int(budget))
+        self.used = 0
+        self._cv = threading.Condition()
+
+    def acquire(self, need: int) -> int:
+        need = max(1, min(int(need), self.budget))  # 单次不超过总预算, 避免互等
+        with self._cv:
+            while self.used + need > self.budget:
+                self._cv.wait()
+            self.used += need
+        return need
+
+    def release(self, need: int) -> None:
+        with self._cv:
+            self.used = max(0, self.used - int(need))
+            self._cv.notify_all()
+
+
+_MEM_GATE = _MemGate(MEM_BUDGET_BYTES)
 
 # 亿级模式: 按路径哈希分桶落盘, 逐桶归并比对, 内存占用与文件总数解耦
 BUCKET_COUNT = 256
-EXT_SECONDARY_LIMIT = 50000              # 亿级模式下最多做多少次相似度二次比对
 
 CSV_HEADER = [
     "pair", "status", "rel_path",
@@ -144,9 +168,43 @@ def local_md5(file_path: str, chunk_size: int = 1024 * 1024) -> str:
     return h.hexdigest()
 
 
-def local_read_bytes(file_path: str, max_bytes: int) -> bytes:
-    with open(file_path, "rb") as f:
-        return f.read(max_bytes)
+def _open_local_stream(file_path: str):
+    """打开本地文件流(调用方负责 close)"""
+    return open(file_path, "rb")
+
+
+class _RemoteStream:
+    """远程文件的只读流包装: 关闭时同时释放 SFTP 通道"""
+
+    def __init__(self, client, remote_path: str):
+        self._sftp = client.open_sftp()
+        try:
+            self._f = self._sftp.open(remote_path, "rb")
+        except Exception:
+            self._sftp.close()
+            raise
+
+    def read(self, n: int = -1) -> bytes:
+        return self._f.read(n)
+
+    def seek(self, offset: int, whence: int = 0):
+        return self._f.seek(offset, whence)
+
+    def tell(self):
+        return self._f.tell()
+
+    def close(self) -> None:
+        try:
+            self._f.close()
+        finally:
+            self._sftp.close()
+
+
+def _open_side_stream(is_remote: bool, client, file_path: str):
+    """返回该侧文件的流打开函数(惰性, 调用方负责 close)"""
+    if is_remote:
+        return lambda: _RemoteStream(client, file_path)
+    return lambda: _open_local_stream(file_path)
 
 
 # ---------------------------------------------------------------------------
@@ -366,23 +424,6 @@ def _iter_remote_meta(client, remote_dir: str, timeout: int = 3600):
 def remote_scan_meta(client, remote_dir: str, timeout: int = 3600) -> Dict[str, int]:
     """一次 find 拿到远程目录下所有文件的 (相对路径 -> 大小)"""
     return dict(_iter_remote_meta(client, remote_dir, timeout))
-
-
-def remote_read_bytes(client, remote_path: str, max_bytes: int,
-                      retries: int = 1) -> bytes:
-    """通过 SFTP 读取远程文件前 max_bytes 字节"""
-    last_err = None
-    for _ in range(max(0, retries) + 1):
-        sftp = client.open_sftp()
-        try:
-            with sftp.open(remote_path, "rb") as f:
-                data = f.read(max_bytes)
-        finally:
-            sftp.close()
-        if data:
-            return data
-        last_err = IOError("远程文件读取为空")
-    raise last_err
 
 
 # ---------------------------------------------------------------------------
@@ -637,20 +678,84 @@ def _dhash(image) -> int:
     return bits
 
 
-def _image_similarity(a_bytes: bytes, b_bytes: bytes) -> Dict:
-    from PIL import Image
-    im1 = Image.open(io.BytesIO(a_bytes))
-    im2 = Image.open(io.BytesIO(b_bytes))
-    h1, h2 = _dhash(im1), _dhash(im2)
+def _counts_ratio(c1: Dict[bytes, int], c2: Dict[bytes, int]) -> float:
+    """两个块哈希多重集的覆盖率相似度"""
+    n1, n2 = sum(c1.values()), sum(c2.values())
+    if not n1 and not n2:
+        return 100.0
+    if not n1 or not n2:
+        return 0.0
+    inter = sum(min(v, c2.get(h, 0)) for h, v in c1.items())
+    return 200.0 * inter / (n1 + n2)
 
-    dist = bin(h1 ^ h2).count("1")
-    score = (64 - dist) / 64 * 100.0
-    return {
-        "method": "image-dHash",
-        "score": round(score, 1),
-        "note": f"{im1.width}x{im1.height} vs {im2.width}x{im2.height}, "
-                f"汉明距离 {dist}/64",
-    }
+
+def _stream_signature(open_fn, size: int) -> Optional[Dict[bytes, int]]:
+    """单侧流式摘要: 逐块读取并计算块哈希, 内存有界, 覆盖全文
+    非 UTF-8 内容返回 None(按二进制处理)"""
+    size = max(0, int(size))
+    chunk = max(512, size // 100000)   # 自适应块大小, 摘要条目数有界
+    step = max(1, chunk // 2)          # 半块重叠, 降低错位影响
+    got = _MEM_GATE.acquire(32 * 1024 * 1024)
+    counts: Dict[bytes, int] = {}
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    try:
+        f = open_fn()
+        try:
+            buf = bytearray()
+            while True:
+                data = f.read(1 << 20)
+                if not data:
+                    break
+                decoder.decode(data)   # 仅做编码校验, 不驻留文本
+                buf.extend(data)
+                while len(buf) >= chunk:
+                    mv = memoryview(buf)[:chunk]
+                    h = hashlib.blake2b(mv, digest_size=8).digest()
+                    mv.release()
+                    counts[h] = counts.get(h, 0) + 1
+                    del buf[:step]
+            if buf:
+                h = hashlib.blake2b(bytes(buf), digest_size=8).digest()
+                counts[h] = counts.get(h, 0) + 1
+        finally:
+            f.close()
+    except UnicodeDecodeError:
+        return None
+    finally:
+        _MEM_GATE.release(got)
+    return counts
+
+
+def _side_image_digest(open_fn, size: int):
+    """单侧图片摘要: 只保留 64 位 dHash, 处理完立即释放图像
+    图片不设大小限制, 全量解码; 内存由全局预算闸门串行化"""
+    from PIL import Image
+    f = open_fn()
+    try:
+        im = Image.open(f)
+        w, h = im.size
+    finally:
+        f.close()
+    est = max(64 * 1024 * 1024, w * h * 5)  # 原图解码 + 灰度副本估算
+    got = _MEM_GATE.acquire(est)
+    try:
+        f = open_fn()
+        try:
+            im = Image.open(f)
+            digest = _dhash(im)
+            return digest, f"{im.width}x{im.height}"
+        finally:
+            f.close()
+    finally:
+        _MEM_GATE.release(got)
+
+
+def _read_exact(open_fn) -> bytes:
+    f = open_fn()
+    try:
+        return f.read()
+    finally:
+        f.close()
 
 
 def _text_similarity(a_bytes: bytes, b_bytes: bytes) -> Optional[Dict]:
@@ -660,8 +765,6 @@ def _text_similarity(a_bytes: bytes, b_bytes: bytes) -> Optional[Dict]:
     except UnicodeDecodeError:
         return None
 
-    t1 = t1[:TEXT_COMPARE_CHARS]
-    t2 = t2[:TEXT_COMPARE_CHARS]
     if not t1 and not t2:
         return {"method": "text", "score": 100.0, "note": "两边都是空文件"}
 
@@ -680,46 +783,72 @@ SIDE_REMOTE = "remote"
 
 def secondary_compare(
     ext: str,
-    a_bytes_provider: Callable[[], bytes],
-    b_bytes_provider: Callable[[], bytes],
+    a_open: Callable[[], object],
+    b_open: Callable[[], object],
+    a_size: int = 0,
+    b_size: int = 0,
     threshold: float = 90.0,
 ) -> Dict:
     """
-    MD5 不一致时的二次比对。
+    MD5 不一致时的二次比对(全量内容, 不设大小上限)。
 
-    a_bytes_provider / b_bytes_provider 是两个惰性回调,只有真的要比对时
-    才去读字节,避免 MD5 一致时的额外 IO。
+    a_open / b_open: 惰性返回二进制流的函数(本地文件或远程 SFTP 流),
+    一次只处理一侧, 处理完立即关闭, 避免两侧文件同时驻留内存。
 
     返回 {"method","score","similar","note"}
     """
+    a_size = max(0, int(a_size or 0))
+    b_size = max(0, int(b_size or 0))
     try:
-        a_bytes = a_bytes_provider()
-        b_bytes = b_bytes_provider()
+        if not a_size and not b_size:
+            return {"method": "none", "score": 100.0, "similar": True,
+                    "note": "两边都是空文件"}
+
+        result = None
+        image_error = ""
+        if ext in IMAGE_EXTS:
+            try:
+                h1, wh1 = _side_image_digest(a_open, a_size)
+                h2, wh2 = _side_image_digest(b_open, b_size)
+                dist = bin(h1 ^ h2).count("1")
+                score = (64 - dist) / 64 * 100.0
+                result = {
+                    "method": "image-dHash",
+                    "score": round(score, 1),
+                    "note": f"{wh1} vs {wh2}, 汉明距离 {dist}/64",
+                }
+            except Exception as e:
+                image_error = f"图片相似度计算失败: {type(e).__name__}: {e}"
+
+        if result is None:
+            if a_size + b_size <= TEXT_EXACT_CHARS:
+                got = _MEM_GATE.acquire(a_size + b_size + 1024 * 1024)
+                try:
+                    a_bytes = _read_exact(a_open)
+                    b_bytes = _read_exact(b_open)
+                finally:
+                    _MEM_GATE.release(got)
+                result = _text_similarity(a_bytes, b_bytes)
+            else:
+                # 大文本: 两侧依次流式摘要, 不保存全文
+                c1 = _stream_signature(a_open, a_size)
+                c2 = _stream_signature(b_open, b_size)
+                if c1 is not None and c2 is not None:
+                    result = {
+                        "method": "text-chunk",
+                        "score": round(_counts_ratio(c1, c2), 1),
+                        "note": f"对比 {a_size} / {b_size} 字节",
+                    }
+
+        if result is None:
+            return {"method": "none", "score": 0.0, "similar": False,
+                    "note": image_error or "二进制文件,无可用二次比对方式"}
+
+        result["similar"] = result["score"] >= threshold
+        return result
     except Exception as e:
         return {"method": "none", "score": 0.0, "similar": False,
                 "note": f"读取失败: {e}"}
-
-    if not a_bytes and not b_bytes:
-        return {"method": "none", "score": 100.0, "similar": True,
-                "note": "两边都是空文件"}
-
-    result = None
-    image_error = ""
-    if ext in IMAGE_EXTS:
-        try:
-            result = _image_similarity(a_bytes, b_bytes)
-        except Exception as e:
-            image_error = f"图片相似度计算失败: {type(e).__name__}: {e}"
-
-    if result is None:
-        result = _text_similarity(a_bytes, b_bytes)
-
-    if result is None:
-        return {"method": "none", "score": 0.0, "similar": False,
-                "note": image_error or "二进制文件,无可用二次比对方式"}
-
-    result["similar"] = result["score"] >= threshold
-    return result
 
 
 # ===========================================================================
@@ -916,7 +1045,6 @@ def compare_pair_external(
     b_remote = _side_type_of(pair, "b") == "remote"
     tmpdir = tempfile.mkdtemp(prefix="cmp_ext_")
     executor = ThreadPoolExecutor(max_workers=max(1, int(hash_workers)))
-    secondary_used = 0
 
     try:
         # ---- 扫描 + 分桶 (流式, 内存 O(1)) ----
@@ -1074,32 +1202,13 @@ def compare_pair_external(
                     emit("matched", entry)
                     continue
 
-                if secondary_used >= EXT_SECONDARY_LIMIT:
-                    entry["secondary"] = {
-                        "similar": False, "method": "skipped",
-                        "score": "", "note": "亿级模式相似度比对已达上限",
-                    }
-                    emit("differs", entry)
-                    continue
-
-                secondary_used += 1
                 ext = os.path.splitext(rel)[1].lower()
-                # 图片需完整读取才能正确解码算 dHash, 使用更大的读取上限
-                read_limit = IMAGE_MAX_BYTES if ext in IMAGE_EXTS else MAX_SECONDARY_BYTES
-                if a_remote:
-                    a_provider = (lambda p=a_abs, rl=read_limit: remote_read_bytes(
-                        ssh_client, p, rl))
-                else:
-                    a_provider = (lambda p=a_abs, rl=read_limit: local_read_bytes(
-                        p, rl))
-                if b_remote:
-                    b_provider = (lambda p=b_abs, rl=read_limit: remote_read_bytes(
-                        ssh_client, p, rl))
-                else:
-                    b_provider = (lambda p=b_abs, rl=read_limit: local_read_bytes(
-                        p, rl))
-
-                sec = secondary_compare(ext, a_provider, b_provider, threshold)
+                # 全量比对: 单侧流式处理, 内存由全局预算闸门控制
+                a_open = _open_side_stream(a_remote, ssh_client, a_abs)
+                b_open = _open_side_stream(b_remote, ssh_client, b_abs)
+                sec = secondary_compare(ext, a_open, b_open,
+                                        a_map.get(rel, 0), b_map.get(rel, 0),
+                                        threshold)
                 entry["secondary"] = sec
                 emit("similar" if sec["similar"] else "differs", entry)
 
@@ -1130,6 +1239,7 @@ def compare_pairs(
     session=None,             # SessionStore: 传入则记录断点并跳过已完成比对项
     session_progress_cb: Optional[Callable[[int], None]] = None,
     csv_append: bool = False,  # 断点续跑时追加写 CSV
+    result_store=None,         # ResultStore: 传入则全量持久化明细(不受内存上限)
 ) -> Dict:
     """
     核心对比函数。
@@ -1240,6 +1350,12 @@ def compare_pairs(
             # 记录断点: 该 rel 已完成比对, 续跑时不再重复处理
             try:
                 session.mark_done(pi, entry["rel"])
+            except Exception:
+                pass
+        if result_store is not None:
+            # 全量持久化明细, 操作/导出不再受内存保留上限限制
+            try:
+                result_store.add(kind, entry)
             except Exception:
                 pass
         if csv_writer:
@@ -1497,28 +1613,12 @@ def compare_pairs(
                 if a_md5 == b_md5:
                     emit("matched", entry)
                 else:
-                    # 图片需完整读取才能正确解码算 dHash, 使用更大的读取上限
-                    read_limit = IMAGE_MAX_BYTES if ext in IMAGE_EXTS else MAX_SECONDARY_BYTES
-                    # 准备二次比对的惰性 provider —— per-side
-                    if a_is_remote:
-                        a_provider: Callable[[], bytes] = (
-                            lambda p=a_abs, rl=read_limit: remote_read_bytes(
-                                ssh_client, p, rl))
-                    else:
-                        a_provider = (
-                            lambda p=a_abs, rl=read_limit: local_read_bytes(
-                                p, rl))
-
-                    if b_is_remote:
-                        b_provider: Callable[[], bytes] = (
-                            lambda p=b_abs, rl=read_limit: remote_read_bytes(
-                                ssh_client, p, rl))
-                    else:
-                        b_provider = (
-                            lambda p=b_abs, rl=read_limit: local_read_bytes(
-                                p, rl))
-
-                    sec = secondary_compare(ext, a_provider, b_provider, threshold)
+                    # 全量比对: 单侧流式处理, 内存由全局预算闸门控制
+                    a_open = _open_side_stream(a_is_remote, ssh_client, a_abs)
+                    b_open = _open_side_stream(b_is_remote, ssh_client, b_abs)
+                    sec = secondary_compare(
+                        ext, a_open, b_open,
+                        a_sizes.get(rel, 0), b_sizes.get(rel, 0), threshold)
                     entry["secondary"] = sec
                     if sec["similar"]:
                         emit("similar", entry)
@@ -1767,7 +1867,8 @@ def compare_pairs(
                     else (lambda base, rel: posixpath.join(base, rel))
                 )
                 duplicates["a"] = _merge_cross_duplicates(
-                    dup_a_tmp, pair_labels, bases_a, join_a)
+                    dup_a_tmp, pair_labels, bases_a, join_a,
+                    result_store=result_store, scope="a")
 
             if len(dup_b_tmp) >= 2:
                 bases_b = [p["side_b_dir"] for p in pairs]
@@ -1777,7 +1878,8 @@ def compare_pairs(
                     else (lambda base, rel: posixpath.join(base, rel))
                 )
                 duplicates["b"] = _merge_cross_duplicates(
-                    dup_b_tmp, pair_labels, bases_b, join_b)
+                    dup_b_tmp, pair_labels, bases_b, join_b,
+                    result_store=result_store, scope="b")
 
     finally:
         try:
@@ -1786,6 +1888,11 @@ def compare_pairs(
             executor.shutdown(wait=False)
         if dup_tmpdir:
             shutil.rmtree(dup_tmpdir, ignore_errors=True)
+        if result_store is not None:
+            try:
+                result_store.flush()
+            except Exception:
+                pass
 
     stopped = bool(stop_flag and stop_flag.is_set())
     counts = dict(counters)
@@ -1834,7 +1941,8 @@ def _write_paths_tmp(rel_paths, pair_index: int, tmpdir: str, scope: str) -> str
 
 def _merge_cross_duplicates(tmp_files: List[str], pair_labels: List[str],
                             bases: List[str], join_fn,
-                            keep_limit: int = KEEP_LIMIT) -> Dict:
+                            keep_limit: int = KEEP_LIMIT,
+                            result_store=None, scope: str = "") -> Dict:
     def _iter(path: str):
         with open(path, "r", encoding="utf-8",
                   errors="surrogateescape") as f:
@@ -1855,14 +1963,21 @@ def _merge_cross_duplicates(tmp_files: List[str], pair_labels: List[str],
         if len(idxs) < 2:
             continue
         total += 1
+        entry = {
+            "rel": rel,
+            "pairs": idxs,
+            "labels": [pair_labels[i] if i < len(pair_labels) else str(i)
+                       for i in idxs],
+            "paths": [join_fn(bases[i], rel) for i in idxs],
+        }
+        if result_store is not None:
+            # 全量落盘: 重复路径导出不受内存保留上限影响
+            try:
+                result_store.add_dup(scope, entry)
+            except Exception:
+                pass
         if len(entries) < keep_limit:
-            entries.append({
-                "rel": rel,
-                "pairs": idxs,
-                "labels": [pair_labels[i] if i < len(pair_labels) else str(i)
-                           for i in idxs],
-                "paths": [join_fn(bases[i], rel) for i in idxs],
-            })
+            entries.append(entry)
         else:
             truncated = True
 
