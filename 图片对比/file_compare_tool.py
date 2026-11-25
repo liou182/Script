@@ -187,7 +187,8 @@ def compare_worker(mode: str,
                    log_dir: str,
                    external_mode: bool = False,
                    session_path: str = "",
-                   csv_append: bool = False):
+                   csv_append: bool = False,
+                   compare_level: str = "sim"):
 
     os.makedirs(log_dir, exist_ok=True)
 
@@ -201,6 +202,7 @@ def compare_worker(mode: str,
             store = SessionStore(session_path, meta={
                 "mode": mode, "pairs": len(pairs),
                 "threshold": threshold, "csv_path": csv_out or "",
+                "compare_level": compare_level,
             })
             dc = store.done_count()
             if dc:
@@ -350,7 +352,7 @@ def compare_worker(mode: str,
             log("[1/2] 本地模式,无需 SSH")
 
         log(f"[2/2] 开始对比 {len(pairs)} 个目录对 "
-            f"(哈希线程 {hash_workers} / 远程并发 {remote_jobs}"
+            f"(层级 {compare_level} / 哈希线程 {hash_workers} / 远程并发 {remote_jobs}"
             f"{' / 分桶模式' if external_mode else ''})")
 
         def _pair_log(msg):
@@ -370,6 +372,7 @@ def compare_worker(mode: str,
             session=store,
             csv_append=csv_append,
             result_store=result_store,
+            compare_level=compare_level,
         )
         report["run_id"] = run_id
         report["result_db"] = result_path
@@ -787,6 +790,9 @@ def op_worker(mode: str,
 
 def _fmt_detail(kind: str, entry: Dict) -> str:
     if kind == "matched":
+        sec = entry.get("secondary") or {}
+        if sec.get("method") == "path-only":
+            return sec.get("note", "仅按路径名匹配")
         return f"MD5 {entry['side_a_md5']}"
     if kind == "similar":
         sec = entry.get("secondary") or {}
@@ -956,6 +962,25 @@ class ModeTab(ttk.Frame):
         tk.Checkbutton(row_par, text="亿级模式(分桶,低内存)",
                        variable=self.var_external).pack(side="left")
 
+        # 对比方式一行 (递进: 路径名字 ⊂ MD5 ⊂ 相似度)
+        row_cmp = ttk.Frame(frm_cfg)
+        row_cmp.pack(fill="x", padx=4, pady=(0, 4))
+        ttk.Label(row_cmp, text="对比方式:").pack(side="left")
+        self.var_cmp_path = tk.BooleanVar(value=True)
+        tk.Checkbutton(row_cmp, text="路径名字(基础)",
+                       variable=self.var_cmp_path,
+                       state="disabled").pack(side="left", padx=(2, 8))
+        self.var_cmp_md5 = tk.BooleanVar(value=True)
+        tk.Checkbutton(row_cmp, text="MD5",
+                       variable=self.var_cmp_md5,
+                       command=self._on_cmp_md5_toggle).pack(side="left", padx=(0, 8))
+        self.var_cmp_sim = tk.BooleanVar(value=True)
+        tk.Checkbutton(row_cmp, text="相似度",
+                       variable=self.var_cmp_sim,
+                       command=self._on_cmp_sim_toggle).pack(side="left", padx=(0, 8))
+        tk.Label(row_cmp, text="(递进: 勾相似度自动含 MD5+路径, 只勾路径则不读文件内容)",
+                 fg="#888").pack(side="left")
+
         # 按钮 + 进度
         frm_btn = ttk.Frame(left)
         frm_btn.pack(fill="x", pady=4)
@@ -1119,6 +1144,24 @@ class ModeTab(ttk.Frame):
         except Exception:
             pass
 
+    # ---------- 对比方式联动 ----------
+    def _on_cmp_sim_toggle(self):
+        # 递进: 勾相似度 => 自动勾 MD5 (路径为基础, 始终生效)
+        if self.var_cmp_sim.get():
+            self.var_cmp_md5.set(True)
+
+    def _on_cmp_md5_toggle(self):
+        # 递进: 取消 MD5 => 相似度自动取消
+        if not self.var_cmp_md5.get():
+            self.var_cmp_sim.set(False)
+
+    def _compare_level(self) -> str:
+        if self.var_cmp_sim.get():
+            return "sim"
+        if self.var_cmp_md5.get():
+            return "md5"
+        return "path"
+
     # ---------- 文件选择 ----------
     def _pick_dir(self, var, which):
         d = filedialog.askdirectory(title=f"选择 {which} 目录")
@@ -1253,12 +1296,13 @@ class ModeTab(ttk.Frame):
         os.makedirs(self.log_dir, exist_ok=True)
         csv_out = self.var_csv.get() if self.var_csv_enable.get() else ""
 
-        # ---- 断点会话: 同一目录对/阈值复用同一个会话库 ----
+        # ---- 断点会话: 同一目录对/阈值/对比层级复用同一个会话库 ----
         import hashlib as _hl
+        compare_level = self._compare_level()
         key_src = "|".join(
             [self.mode]
             + [f"{p['side_a_dir']}<->{p['side_b_dir']}" for p in self.pairs]
-            + [f"th={threshold}"])
+            + [f"th={threshold}", f"lv={compare_level}"])
         skey = _hl.md5(key_src.encode("utf-8",
                                       errors="surrogateescape")).hexdigest()[:16]
         sess_dir = os.path.join(self.log_dir, "sessions")
@@ -1318,7 +1362,7 @@ class ModeTab(ttk.Frame):
                   [dict(p) for p in self.pairs], login,
                   threshold, csv_out, hw, rj, self.log_dir,
                   bool(self.var_external.get()),
-                  session_path, csv_append),
+                  session_path, csv_append, compare_level),
             daemon=True,
         )
         self.thread.start()
@@ -1560,6 +1604,9 @@ class ModeTab(ttk.Frame):
                     w.writerow([
                         f"# similarity_threshold: "
                         f"{self.last_report.get('threshold', '')}%"])
+                    w.writerow([
+                        f"# compare_level: "
+                        f"{self.last_report.get('compare_level', '')}"])
                     w.writerow([f"# kinds: {k}"])
                     for p in self.last_report.get("pairs", []):
                         w.writerow([

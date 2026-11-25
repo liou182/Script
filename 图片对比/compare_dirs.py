@@ -1035,6 +1035,7 @@ def compare_pair_external(
     ssh_client=None,
     stop_flag: Optional[threading.Event] = None,
     buckets: int = BUCKET_COUNT,
+    compare_level: str = "sim",
     base_pct: float = 0.0,
     span_pct: float = 100.0,
 ) -> None:
@@ -1105,6 +1106,24 @@ def compare_pair_external(
 
             common = a_keys & b_keys
             info["common"] += len(common)
+
+            # ---- 仅按路径名: 不读文件内容, 公有直接归 matched ----
+            if compare_level == "path":
+                for rel in sorted(common):
+                    emit("matched", {
+                        "pair": pi, "label": label, "rel": rel,
+                        "side_a": _join_path(pair, "a", a_dir, rel),
+                        "side_b": _join_path(pair, "b", b_dir, rel),
+                        "side_a_md5": "", "side_b_md5": "",
+                        "secondary": {
+                            "similar": True, "method": "path-only",
+                            "score": "", "note": "仅按路径名匹配",
+                        },
+                        "error": "",
+                    })
+                prog(base_pct + span_pct * (0.12 + 0.88 * (bi + 1) / buckets),
+                     f"[分桶模式] {bi + 1}/{buckets} 桶完成 ({label})")
+                continue
 
             # 尺寸预筛: 大小不同 -> 内容必然不同, 跳过哈希
             # 注意: 图片即使尺寸不同也可能视觉相似, 不做尺寸预筛, 强制走 MD5 + 图片相似度
@@ -1202,6 +1221,15 @@ def compare_pair_external(
                     emit("matched", entry)
                     continue
 
+                # md5 层级: MD5 不同直接判 differs, 不做相似度
+                if compare_level == "md5":
+                    entry["secondary"] = {
+                        "similar": False, "method": "md5",
+                        "score": "", "note": "MD5 不同",
+                    }
+                    emit("differs", entry)
+                    continue
+
                 ext = os.path.splitext(rel)[1].lower()
                 # 全量比对: 单侧流式处理, 内存由全局预算闸门控制
                 a_open = _open_side_stream(a_remote, ssh_client, a_abs)
@@ -1236,6 +1264,7 @@ def compare_pairs(
     ssh_client=None,          # remote-remote 时必传
     external_mode: bool = False,      # 亿级模式: 分桶落盘, 内存不随文件数增长
     bucket_count: int = BUCKET_COUNT,
+    compare_level: str = "sim",   # 对比层级: path(仅路径名) < md5(路径+MD5) < sim(路径+MD5+相似度)
     session=None,             # SessionStore: 传入则记录断点并跳过已完成比对项
     session_progress_cb: Optional[Callable[[int], None]] = None,
     csv_append: bool = False,  # 断点续跑时追加写 CSV
@@ -1303,6 +1332,7 @@ def compare_pairs(
                 f"{datetime.datetime.now().isoformat(timespec='seconds')}"
             ])
             csv_writer.writerow([f"# similarity_threshold: {threshold}%"])
+            csv_writer.writerow([f"# compare_level: {compare_level}"])
             csv_writer.writerow([
                 f"# hash_workers: {hash_workers}, remote_jobs: {remote_jobs}"
             ])
@@ -1416,6 +1446,7 @@ def compare_pairs(
                         threshold=threshold, hash_workers=hash_workers,
                         remote_jobs=remote_jobs, ssh_client=ssh_client,
                         stop_flag=stop_flag, buckets=bucket_count,
+                        compare_level=compare_level,
                         base_pct=pair_base, span_pct=pair_span)
                 except Exception as e:
                     msg = f"⚠ [{label}] 分桶对比失败: {e}"
@@ -1538,6 +1569,22 @@ def compare_pairs(
                 prog(pair_base + pair_span, f"{label} 完成")
                 continue
 
+            # ---- 仅按路径名: 不读文件内容, 公有直接归 matched ----
+            if compare_level == "path":
+                for rel in common:
+                    emit("matched", {
+                        "pair": pi, "label": label, "rel": rel,
+                        "side_a": a_files[rel], "side_b": b_files[rel],
+                        "side_a_md5": "", "side_b_md5": "",
+                        "secondary": {
+                            "similar": True, "method": "path-only",
+                            "score": "", "note": "仅按路径名匹配",
+                        },
+                        "error": "",
+                    })
+                prog(pair_base + pair_span, f"{label} 完成 (仅按路径名)")
+                continue
+
             # ---- 尺寸预筛: 大小不同 -> 内容必然不同(跳过 MD5) ----
             # 注意: 图片即使尺寸不同也可能视觉相似, 不做尺寸预筛, 强制走 MD5 + 图片相似度
             same_size_common: List[str] = []
@@ -1612,6 +1659,13 @@ def compare_pairs(
 
                 if a_md5 == b_md5:
                     emit("matched", entry)
+                elif compare_level == "md5":
+                    # md5 层级: MD5 不同直接判 differs, 不做相似度
+                    entry["secondary"] = {
+                        "similar": False, "method": "md5",
+                        "score": "", "note": "MD5 不同",
+                    }
+                    emit("differs", entry)
                 else:
                     # 全量比对: 单侧流式处理, 内存由全局预算闸门控制
                     a_open = _open_side_stream(a_is_remote, ssh_client, a_abs)
@@ -1920,6 +1974,7 @@ def compare_pairs(
         "truncated": sorted(truncated),
         "keep_limit": KEEP_LIMIT,
         "threshold": threshold,
+        "compare_level": compare_level,
         "stopped": stopped,
         "csv_path": csv_path or "",
         "duplicates": duplicates,
@@ -2030,6 +2085,7 @@ def export_entries_csv(report: Dict, kinds: List[str], csv_path: str) -> int:
             f"{datetime.datetime.now().isoformat(timespec='seconds')}"
         ])
         w.writerow([f"# similarity_threshold: {report.get('threshold', '')}%"])
+        w.writerow([f"# compare_level: {report.get('compare_level', '')}"])
         w.writerow([f"# kinds: {', '.join(kinds)}"])
         for p in report.get("pairs", []):
             w.writerow([
@@ -2104,6 +2160,10 @@ def main():
     for p in (p_local, p_remote):
         p.add_argument("--threshold", type=float, default=90.0,
                        help="二次比对相似度阈值百分比 (默认 90)")
+        p.add_argument("--compare-level", default="sim",
+                       choices=["path", "md5", "sim"],
+                       help="对比层级(递进): path=仅路径名, md5=路径+MD5, "
+                            "sim=路径+MD5+相似度 (默认 sim)")
         p.add_argument("--hash-workers", type=int,
                        default=min(8, os.cpu_count() or 4),
                        help="本地 MD5 并行线程数 (默认 CPU 数,最多 8)")
@@ -2164,6 +2224,7 @@ def main():
             remote_jobs=args.remote_jobs,
             ssh_client=client,
             external_mode=args.external,
+            compare_level=args.compare_level,
         )
 
         # ---- 汇总输出 ----
