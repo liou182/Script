@@ -51,6 +51,84 @@ MEM_BUDGET_BYTES = 512 * 1024 * 1024     # 二次比对全局内存预算(并发
 TEXT_EXACT_CHARS = 60000                 # 小文本用精确 difflib 的阈值
 
 
+# ---------------------------------------------------------------------------
+# 扫描结果缓存: 同一 pair 在进程内复用扫描产物, 避免重复遍历大目录
+# ---------------------------------------------------------------------------
+# key 由 _pair_cache_key() 生成, value 分两种结构:
+#   普通模式   -> ("normal", a_files, a_sizes, b_files, b_sizes)
+#   分桶模式   -> ("bucket", tmpdir, a_paths, a_count, b_paths, b_count)
+_SCAN_CACHE: Dict[str, Tuple] = {}
+# 分桶模式里已缓存的 tmpdir 路径集合, finally 清理时要跳过
+_BUCKET_TMPDIRS: set = set()
+
+
+def _side_fingerprint(which: str, pair: Dict, client) -> str:
+    """生成某侧的唯一指纹, 用于构造 pair 缓存 key.
+
+    远程侧: host:port + dir; 本地侧: dir.
+    不纳入 mtime/文件列表, 缓存默认"进程内目录未变化"——用户在 UI 上
+    连续切换 compare_level 时, 目录几乎不可能变; 若需强制刷新可调用
+    clear_scan_cache().
+    """
+    dir_path = pair[f"side_{which}_dir"]
+    if _side_type_of(pair, which) == "remote":
+        host = port = "?"
+        try:
+            t = client.get_transport()
+            if t:
+                host, port = t.getpeername()[:2]
+        except Exception:
+            pass
+        return f"remote:{host}:{port}:{dir_path}"
+    return f"local:{dir_path}"
+
+
+def _pair_cache_key(pair: Dict, ssh_client=None) -> str:
+    ca = _client_for(pair, "a", ssh_client)
+    cb = _client_for(pair, "b", ssh_client)
+    return _side_fingerprint("a", pair, ca) + "|" + _side_fingerprint("b", pair, cb)
+
+
+def get_scan_cache(key: str):
+    return _SCAN_CACHE.get(key)
+
+
+def set_scan_cache(key: str, value: Tuple):
+    _SCAN_CACHE[key] = value
+    if value and value[0] == "bucket":
+        _BUCKET_TMPDIRS.add(value[1])
+
+
+def invalidate_scan_cache(key: str):
+    """失效单个 pair 的缓存; 若为分桶模式, 同时清理临时目录."""
+    v = _SCAN_CACHE.pop(key, None)
+    if v and v[0] == "bucket":
+        tmpdir = v[1]
+        _BUCKET_TMPDIRS.discard(tmpdir)
+        try:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        except Exception:
+            pass
+
+
+def clear_scan_cache():
+    """清空全部缓存, 分桶模式相关临时目录一并清理."""
+    for v in _SCAN_CACHE.values():
+        if v and v[0] == "bucket":
+            try:
+                shutil.rmtree(v[1], ignore_errors=True)
+            except Exception:
+                pass
+    _SCAN_CACHE.clear()
+    _BUCKET_TMPDIRS.clear()
+
+
+def scan_cache_stats() -> Dict[str, int]:
+    n_bucket = sum(1 for v in _SCAN_CACHE.values() if v and v[0] == "bucket")
+    return {"total": len(_SCAN_CACHE), "bucket": n_bucket,
+            "normal": len(_SCAN_CACHE) - n_bucket}
+
+
 class _MemGate:
     """加权内存预算闸门: 大文件比对按预计占用申请额度, 避免多线程叠加崩溃"""
 
@@ -918,6 +996,15 @@ def _is_remote(pair: Dict, which: str) -> bool:
     return _side_type_of(pair, which) == "remote"
 
 
+def _client_for(pair: Dict, which: str, default):
+    """取某侧的 SSH client: 优先 pair 上挂的 client_a/client_b, 否则回退全局默认.
+
+    同主机 remote-remote 模式不传 client_a/client_b, 两侧都回退到 default,
+    行为与历史完全一致; 跨服务器模式分别挂两个 client, 实现两侧不同主机.
+    """
+    return pair.get(f"client_{which}") or default
+
+
 def _join_path(pair: Dict, which: str, base: str, rel: str) -> str:
     which_type = _side_type_of(pair, which)
     if which_type == "local":
@@ -1044,37 +1131,59 @@ def compare_pair_external(
     a_dir, b_dir = pair["side_a_dir"], pair["side_b_dir"]
     a_remote = _side_type_of(pair, "a") == "remote"
     b_remote = _side_type_of(pair, "b") == "remote"
-    tmpdir = tempfile.mkdtemp(prefix="cmp_ext_")
+    # 跨服务器: 两侧可能是不同主机的 client
+    ca = _client_for(pair, "a", ssh_client)
+    cb = _client_for(pair, "b", ssh_client)
+
+    ck = _pair_cache_key(pair, ssh_client)
+    cached = get_scan_cache(ck)
+    use_cache = bool(cached and cached[0] == "bucket")
+
+    if use_cache:
+        # 命中缓存: 直接复用上次扫好的桶文件, 跳过目录遍历
+        _, tmpdir, a_paths, a_count, b_paths, b_count = cached
+    else:
+        tmpdir = tempfile.mkdtemp(prefix="cmp_ext_")
     executor = ThreadPoolExecutor(max_workers=max(1, int(hash_workers)))
 
     try:
-        # ---- 扫描 + 分桶 (流式, 内存 O(1)) ----
-        prog(base_pct + span_pct * 0.02, f"[分桶模式] 扫描 side A: {label}")
-        if a_remote:
-            if not remote_is_dir(ssh_client, a_dir):
-                raise FileNotFoundError(f"远程 side A 目录不存在: {a_dir}")
-            a_items = _iter_remote_meta(ssh_client, a_dir)
-        else:
-            adir_abs = os.path.abspath(a_dir)
-            if not os.path.isdir(adir_abs):
-                raise FileNotFoundError(f"本地目录不存在: {a_dir}")
-            a_items = _iter_local_meta(adir_abs)
-        a_paths, a_count = _write_side_buckets(a_items, tmpdir, "a", buckets)
+        if not use_cache:
+            # ---- 扫描 + 分桶 (流式, 内存 O(1)) ----
+            prog(base_pct + span_pct * 0.02,
+                 f"[分桶模式] 扫描 side A: {label}")
+            if a_remote:
+                if not remote_is_dir(ca, a_dir):
+                    raise FileNotFoundError(f"远程 side A 目录不存在: {a_dir}")
+                a_items = _iter_remote_meta(ca, a_dir)
+            else:
+                adir_abs = os.path.abspath(a_dir)
+                if not os.path.isdir(adir_abs):
+                    raise FileNotFoundError(f"本地目录不存在: {a_dir}")
+                a_items = _iter_local_meta(adir_abs)
+            a_paths, a_count = _write_side_buckets(a_items, tmpdir, "a", buckets)
 
-        if stop_flag and stop_flag.is_set():
-            return
+            if stop_flag and stop_flag.is_set():
+                return
 
-        prog(base_pct + span_pct * 0.12, f"[分桶模式] 扫描 side B: {label}")
-        if b_remote:
-            if not remote_is_dir(ssh_client, b_dir):
-                raise FileNotFoundError(f"远程 side B 目录不存在: {b_dir}")
-            b_items = _iter_remote_meta(ssh_client, b_dir)
+            prog(base_pct + span_pct * 0.12,
+                 f"[分桶模式] 扫描 side B: {label}")
+            if b_remote:
+                if not remote_is_dir(cb, b_dir):
+                    raise FileNotFoundError(f"远程 side B 目录不存在: {b_dir}")
+                b_items = _iter_remote_meta(cb, b_dir)
+            else:
+                bdir_abs = os.path.abspath(b_dir)
+                if not os.path.isdir(bdir_abs):
+                    raise FileNotFoundError(f"本地目录不存在: {b_dir}")
+                b_items = _iter_local_meta(bdir_abs)
+            b_paths, b_count = _write_side_buckets(b_items, tmpdir, "b", buckets)
+
+            # 扫描成功 → 写入缓存
+            set_scan_cache(ck, ("bucket", tmpdir, a_paths, a_count, b_paths, b_count))
         else:
-            bdir_abs = os.path.abspath(b_dir)
-            if not os.path.isdir(bdir_abs):
-                raise FileNotFoundError(f"本地目录不存在: {b_dir}")
-            b_items = _iter_local_meta(bdir_abs)
-        b_paths, b_count = _write_side_buckets(b_items, tmpdir, "b", buckets)
+            # 命中缓存: 只更新进度条, 不做目录遍历
+            prog(base_pct + span_pct * 0.08,
+                 f"[分桶模式] 命中扫描缓存 (跳过遍历): {label}")
 
         info["count_a"] = a_count
         info["count_b"] = b_count
@@ -1157,7 +1266,7 @@ def compare_pair_external(
             if a_remote:
                 try:
                     a_md5 = remote_md5_map(
-                        ssh_client, a_dir, rel_paths=same_size, jobs=remote_jobs)
+                        ca, a_dir, rel_paths=same_size, jobs=remote_jobs)
                 except Exception:
                     a_md5 = {}
             else:
@@ -1168,7 +1277,7 @@ def compare_pair_external(
             if b_remote:
                 try:
                     b_md5 = remote_md5_map(
-                        ssh_client, b_dir, rel_paths=same_size, jobs=remote_jobs)
+                        cb, b_dir, rel_paths=same_size, jobs=remote_jobs)
                 except Exception:
                     b_md5 = {}
             else:
@@ -1187,7 +1296,7 @@ def compare_pair_external(
 
                 if not am:
                     try:
-                        am = _remote_md5_via_sftp(ssh_client, a_abs) if a_remote \
+                        am = _remote_md5_via_sftp(ca, a_abs) if a_remote \
                             else local_md5(a_abs)
                     except Exception as e:
                         emit("differs", {
@@ -1199,7 +1308,7 @@ def compare_pair_external(
                         continue
                 if not bm:
                     try:
-                        bm = _remote_md5_via_sftp(ssh_client, b_abs) if b_remote \
+                        bm = _remote_md5_via_sftp(cb, b_abs) if b_remote \
                             else local_md5(b_abs)
                     except Exception as e:
                         emit("differs", {
@@ -1232,8 +1341,8 @@ def compare_pair_external(
 
                 ext = os.path.splitext(rel)[1].lower()
                 # 全量比对: 单侧流式处理, 内存由全局预算闸门控制
-                a_open = _open_side_stream(a_remote, ssh_client, a_abs)
-                b_open = _open_side_stream(b_remote, ssh_client, b_abs)
+                a_open = _open_side_stream(a_remote, ca, a_abs)
+                b_open = _open_side_stream(b_remote, cb, b_abs)
                 sec = secondary_compare(ext, a_open, b_open,
                                         a_map.get(rel, 0), b_map.get(rel, 0),
                                         threshold)
@@ -1248,7 +1357,9 @@ def compare_pair_external(
             executor.shutdown(wait=False, cancel_futures=True)
         except TypeError:
             executor.shutdown(wait=False)
-        shutil.rmtree(tmpdir, ignore_errors=True)
+        # 缓存的桶目录保留给下次复用; 非缓存才清理
+        if not use_cache:
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def compare_pairs(
@@ -1402,10 +1513,14 @@ def compare_pairs(
             except Exception:
                 pass
 
-    # 远程 side 的客户端复用 (remote-remote 时两边都用同一个 client)
-    if any(p["side_type"] == "remote-remote" for p in pairs):
-        if ssh_client is None:
-            raise ValueError("remote-remote 模式需要传入 ssh_client")
+    # 远程 side 必须有可用 client: 每侧优先用 pair 挂的 client_a/client_b,
+    # 否则回退全局 ssh_client (同主机 remote-remote 两侧共用同一个 client)
+    for _p in pairs:
+        for _w in ("a", "b"):
+            if _is_remote(_p, _w) and (_p.get(f"client_{_w}") or ssh_client) is None:
+                raise ValueError(
+                    f"远程侧 {_w.upper()} 需要 SSH client "
+                    f"(传入 ssh_client 或在 pair 上挂 client_{_w})")
 
     executor = ThreadPoolExecutor(max_workers=hash_workers)
     max_pending = max(hash_workers * 8, 16)
@@ -1434,6 +1549,10 @@ def compare_pairs(
             }
             pair_infos.append(info)
 
+            # 跨服务器: 每侧可取不同主机的 client (回退全局 ssh_client)
+            ca = _client_for(pair, "a", ssh_client)
+            cb = _client_for(pair, "b", ssh_client)
+
             prog(pair_base, f"扫描目录对 {pi + 1}/{npairs}: {label}")
 
             # ---- 亿级模式: 分桶落盘比对 ----
@@ -1456,53 +1575,71 @@ def compare_pairs(
                 prog(pair_base + pair_span, f"{label} 完成")
                 continue
 
-            # ---- 扫描 side A ----
-            try:
-                a_dir = pair["side_a_dir"]
-                if _side_type_of(pair, "a") == "local":
-                    a_files, a_sizes = local_scan_dir_meta(a_dir)
-                else:
-                    if not remote_is_dir(ssh_client, a_dir):
-                        msg = f"⚠ [{label}] 远程 side A 目录不存在: {a_dir}"
-                        info["error"] = msg
-                        if log_cb: log_cb(msg)
-                        continue
-                    a_sizes = remote_scan_meta(ssh_client, a_dir)
-                    a_files = {rel: posixpath.join(a_dir, rel) for rel in a_sizes}
-            except FileNotFoundError as e:
-                msg = f"⚠ [{label}] {e}"
-                info["error"] = msg
-                if log_cb: log_cb(msg)
-                continue
-            except Exception as e:
-                msg = f"⚠ [{label}] side A 扫描失败: {e}"
-                info["error"] = msg
-                if log_cb: log_cb(msg)
-                continue
+            # ---- 普通模式扫描 (带缓存) ----
+            ck = _pair_cache_key(pair, ssh_client)
+            cached = get_scan_cache(ck)
+            a_files = a_sizes = b_files = b_sizes = None
 
-            # ---- 扫描 side B ----
-            try:
-                b_dir = pair["side_b_dir"]
-                if _side_type_of(pair, "b") == "local":
-                    b_files, b_sizes = local_scan_dir_meta(b_dir)
-                else:
-                    if not remote_is_dir(ssh_client, b_dir):
-                        msg = f"⚠ [{label}] 远程 side B 目录不存在: {b_dir}"
-                        info["error"] = msg
-                        if log_cb: log_cb(msg)
-                        continue
-                    b_sizes = remote_scan_meta(ssh_client, b_dir)
-                    b_files = {rel: posixpath.join(b_dir, rel) for rel in b_sizes}
-            except FileNotFoundError as e:
-                msg = f"⚠ [{label}] {e}"
-                info["error"] = msg
-                if log_cb: log_cb(msg)
-                continue
-            except Exception as e:
-                msg = f"⚠ [{label}] side B 扫描失败: {e}"
-                info["error"] = msg
-                if log_cb: log_cb(msg)
-                continue
+            if cached and cached[0] == "normal":
+                # 命中缓存, 直接用上次扫好的文件列表
+                _, a_files, a_sizes, b_files, b_sizes = cached
+                prog(pair_base + pair_span * 0.02,
+                     f"命中扫描缓存 (跳过遍历): {label}")
+                if log_cb:
+                    log_cb(f"⚡ [{label}] 复用扫描缓存 ({len(a_files)}+{len(b_files)} 文件)")
+            else:
+                # ---- 扫描 side A ----
+                try:
+                    a_dir = pair["side_a_dir"]
+                    if _side_type_of(pair, "a") == "local":
+                        a_files, a_sizes = local_scan_dir_meta(a_dir)
+                    else:
+                        if not remote_is_dir(ca, a_dir):
+                            msg = f"⚠ [{label}] 远程 side A 目录不存在: {a_dir}"
+                            info["error"] = msg
+                            if log_cb: log_cb(msg)
+                            continue
+                        a_sizes = remote_scan_meta(ca, a_dir)
+                        a_files = {rel: posixpath.join(a_dir, rel) for rel in a_sizes}
+                except FileNotFoundError as e:
+                    msg = f"⚠ [{label}] {e}"
+                    info["error"] = msg
+                    if log_cb: log_cb(msg)
+                    continue
+                except Exception as e:
+                    msg = f"⚠ [{label}] side A 扫描失败: {e}"
+                    info["error"] = msg
+                    if log_cb: log_cb(msg)
+                    continue
+
+                # ---- 扫描 side B ----
+                try:
+                    b_dir = pair["side_b_dir"]
+                    if _side_type_of(pair, "b") == "local":
+                        b_files, b_sizes = local_scan_dir_meta(b_dir)
+                    else:
+                        if not remote_is_dir(cb, b_dir):
+                            msg = f"⚠ [{label}] 远程 side B 目录不存在: {b_dir}"
+                            info["error"] = msg
+                            if log_cb: log_cb(msg)
+                            continue
+                        b_sizes = remote_scan_meta(cb, b_dir)
+                        b_files = {rel: posixpath.join(b_dir, rel) for rel in b_sizes}
+                except FileNotFoundError as e:
+                    msg = f"⚠ [{label}] {e}"
+                    info["error"] = msg
+                    if log_cb: log_cb(msg)
+                    continue
+                except Exception as e:
+                    msg = f"⚠ [{label}] side B 扫描失败: {e}"
+                    info["error"] = msg
+                    if log_cb: log_cb(msg)
+                    continue
+
+                # 扫描成功 → 写入缓存
+                set_scan_cache(ck, ("normal", a_files, a_sizes, b_files, b_sizes))
+                if log_cb:
+                    log_cb(f"💾 [{label}] 扫描结果已缓存")
 
             # ---- 跨侧重复路径: 写入临时文件 ----
             if dup_tmpdir:
@@ -1624,7 +1761,7 @@ def compare_pairs(
             else:
                 try:
                     a_md5_map = remote_md5_map(
-                        ssh_client, a_dir, rel_paths=common, jobs=remote_jobs)
+                        ca, a_dir, rel_paths=common, jobs=remote_jobs)
                 except Exception as e:
                     info["error"] = f"side A 远程 MD5 批量失败: {e}"
                     a_md5_map = {}
@@ -1635,7 +1772,7 @@ def compare_pairs(
             else:
                 try:
                     b_md5_map = remote_md5_map(
-                        ssh_client, b_dir, rel_paths=common, jobs=remote_jobs)
+                        cb, b_dir, rel_paths=common, jobs=remote_jobs)
                 except Exception as e:
                     info["error"] = (info.get("error", "")
                                      + f" | side B 远程 MD5 批量失败: {e}").strip(" |")
@@ -1668,8 +1805,8 @@ def compare_pairs(
                     emit("differs", entry)
                 else:
                     # 全量比对: 单侧流式处理, 内存由全局预算闸门控制
-                    a_open = _open_side_stream(a_is_remote, ssh_client, a_abs)
-                    b_open = _open_side_stream(b_is_remote, ssh_client, b_abs)
+                    a_open = _open_side_stream(a_is_remote, ca, a_abs)
+                    b_open = _open_side_stream(b_is_remote, cb, b_abs)
                     sec = secondary_compare(
                         ext, a_open, b_open,
                         a_sizes.get(rel, 0), b_sizes.get(rel, 0), threshold)
@@ -1698,7 +1835,7 @@ def compare_pairs(
                     if not a_md5:
                         try:
                             h = hashlib.md5()
-                            sftp = ssh_client.open_sftp()
+                            sftp = ca.open_sftp()
                             try:
                                 with sftp.open(a_abs, "rb") as f:
                                     while True:
@@ -1723,7 +1860,7 @@ def compare_pairs(
                     if not b_md5:
                         try:
                             h = hashlib.md5()
-                            sftp = ssh_client.open_sftp()
+                            sftp = cb.open_sftp()
                             try:
                                 with sftp.open(b_abs, "rb") as f:
                                     while True:
@@ -1800,6 +1937,7 @@ def compare_pairs(
                 # 混合: 一侧远程(从 md5_map 取 + 回退 SFTP),一侧本地(线程池)
                 # 为了保持并发,把远程 MD5 收集到一个 dict,然后和本地线程池一起处理
                 remote_side_a = a_is_remote
+                remote_client = ca if remote_side_a else cb
 
                 def _remote_md5(abs_path: str, md5_map: Dict[str, str],
                                 rel_key: str) -> str:
@@ -1807,7 +1945,7 @@ def compare_pairs(
                     if md5:
                         return md5
                     h = hashlib.md5()
-                    sftp = ssh_client.open_sftp()
+                    sftp = remote_client.open_sftp()
                     try:
                         with sftp.open(abs_path, "rb") as f:
                             while True:

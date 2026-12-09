@@ -2,10 +2,17 @@
 paramiko>=3.4.0
 cryptography>=42.0.0
 Pillow>=10.0.0
+pymysql>=1.1.0
 
+# 可选依赖(按需安装)
+#   psycopg2-binary>=2.9.0   —— 「数据库路径下载」使用 PostgreSQL 时需要
+#
 # 说明:
-#   sqlite3   —— Python 标准库, 断点会话/任务库使用, 无需安装
+#   sqlite3   —— Python 标准库, 断点会话/任务库/下载续传库使用, 无需安装
 #   tkinter   —— Python 标准库, GUI 使用, 无需安装
 #
 # 打包 exe 时另需(不在本文件内安装):
 #   pip install pyinstaller
+#
+# 打包注意: 若需 PostgreSQL 支持, 先安装 psycopg2-binary, 并把 psycopg2
+#   加入 hidden-import 后重新打包, 否则 exe 内不可用.

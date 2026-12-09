@@ -50,6 +50,7 @@ from session_store import SessionStore, ResultStore
 MODE_LOCAL_LOCAL = "local-local"
 MODE_REMOTE_REMOTE = "remote-remote"
 MODE_LOCAL_REMOTE = "local-remote"
+MODE_CROSS = "remote-remote-cross"  # 跨服务器: side A/B 为不同 SSH 主机
 
 TABS = [
     (MODE_LOCAL_LOCAL,   "①  本地对比",        "logs/local-local"),
@@ -321,10 +322,44 @@ def compare_worker(mode: str,
             log(f"[断点] 回填历史结果失败(不影响本次对比): {e}")
 
     client = None
+    client_a = None
+    client_b = None
+    cross = bool(login and login.get("cross"))
     need_ssh = mode != MODE_LOCAL_LOCAL
 
+    def _connect_one(li: Dict, tag: str):
+        log(f"[连接] {tag} {li['host']}:{li['port']} -> {li['user']}")
+        c = core.build_ssh_client(
+            host=li["host"], port=li["port"],
+            username=li["user"],
+            password=li.get("password") or None,
+            key_file=li.get("key_file") or None,
+        )
+        log(f"      ✓ {tag} SSH 连接成功")
+        return c
+
     try:
-        if need_ssh:
+        if cross:
+            log("[1/2] 跨服务器模式: 连接 side A 与 side B 两台主机")
+            try:
+                client_a = _connect_one(login["a"], "side A")
+            except Exception as e:
+                err_name = type(e).__name__
+                log(f"      ✗ side A SSH 连接失败: {err_name}: {e}")
+                ui_queue.put((mode, "done", False, f"side A SSH 连接失败: {e}"))
+                return
+            try:
+                client_b = _connect_one(login["b"], "side B")
+            except Exception as e:
+                err_name = type(e).__name__
+                log(f"      ✗ side B SSH 连接失败: {err_name}: {e}")
+                ui_queue.put((mode, "done", False, f"side B SSH 连接失败: {e}"))
+                return
+            # 把两侧 client 挂到每个 pair, 引擎按侧取用 (可不同主机)
+            for _p in pairs:
+                _p["client_a"] = client_a
+                _p["client_b"] = client_b
+        elif need_ssh:
             log(f"[1/2] 连接 {login['host']}:{login['port']} -> {login['user']}")
             try:
                 client = core.build_ssh_client(
@@ -438,6 +473,13 @@ def compare_worker(mode: str,
                 log("SSH 已关闭.")
             except Exception:
                 pass
+        for _c, _tag in ((client_a, "side A SSH"), (client_b, "side B SSH")):
+            if _c:
+                try:
+                    _c.close()
+                    log(f"{_tag} 已关闭.")
+                except Exception:
+                    pass
         if result_store is not None:
             try:
                 result_store.close()
@@ -560,16 +602,17 @@ def op_worker(mode: str,
             )
 
         if target_is_remote:
-            log(f"[2/2] 连接 {login.get('host','?')}:{login.get('port',22)} -> {login.get('user','?')}")
+            # 跨服务器模式: 按目标侧取对应主机的登录信息
+            li = login[side] if (login and login.get("cross")) else login
+            log(f"[2/2] 连接 {li.get('host','?')}:{li.get('port',22)} -> {li.get('user','?')}")
             try:
                 client = core.build_ssh_client(
-                    host=login["host"], port=login["port"],
-                    username=login["user"],
-                    password=login.get("password") or None,
-                    key_file=login.get("key_file") or None,
+                    host=li["host"], port=li["port"],
+                    username=li["user"],
+                    password=li.get("password") or None,
+                    key_file=li.get("key_file") or None,
                 )
                 # 快速验证连接
-                import time as _t
                 client.exec_command("echo ok")[1].channel.recv_exit_status()
             except Exception as e:
                 log(f"✗ SSH 连接失败: {e}")
@@ -857,23 +900,7 @@ class ModeTab(ttk.Frame):
 
         # --- SSH ---
         if need_ssh:
-            frm_ssh = ttk.LabelFrame(left, text="SSH 连接")
-            frm_ssh.pack(fill="x")
-            frm_ssh.columnconfigure(1, weight=1)
-            frm_ssh.columnconfigure(5, weight=1)
-
-            ttk.Label(frm_ssh, text="主机:").grid(row=0, column=0, sticky="e", padx=4, pady=2)
-            self.var_host = tk.StringVar(value="192.168.212.151")
-            ttk.Entry(frm_ssh, textvariable=self.var_host, width=18).grid(row=0, column=1, sticky="we", padx=4, pady=2)
-            ttk.Label(frm_ssh, text="端口:").grid(row=0, column=2, sticky="e", padx=4, pady=2)
-            self.var_port = tk.StringVar(value="22")
-            ttk.Entry(frm_ssh, textvariable=self.var_port, width=5).grid(row=0, column=3, sticky="w", padx=4, pady=2)
-            ttk.Label(frm_ssh, text="用户:").grid(row=0, column=4, sticky="e", padx=4, pady=2)
-            self.var_user = tk.StringVar(value="root")
-            ttk.Entry(frm_ssh, textvariable=self.var_user, width=14).grid(row=0, column=5, sticky="we", padx=4, pady=2)
-            ttk.Label(frm_ssh, text="密码:").grid(row=0, column=6, sticky="e", padx=4, pady=2)
-            self.var_pwd = tk.StringVar()
-            ttk.Entry(frm_ssh, textvariable=self.var_pwd, show="*", width=14).grid(row=0, column=7, sticky="we", padx=4, pady=2)
+            self._build_ssh(left)
 
         # --- 目录对 + 参数 ---
         frm_cfg = ttk.LabelFrame(left, text="目录对比配置")
@@ -1234,8 +1261,43 @@ class ModeTab(ttk.Frame):
 
     def _clear_pairs(self):
         if self.pairs and messagebox.askyesno("确认", "清空所有目录对?"):
+            # 顺便清扫描缓存: 这些 pair 对应的缓存条目一起失效
+            core.clear_scan_cache()
             self.pairs.clear()
             self._refresh_pairs()
+
+    # ---------- SSH: 可被子类覆盖的钩子 (跨服务器模式) ----------
+    def _build_ssh(self, parent):
+        """渲染单个 SSH 连接区块 (同主机模式). 跨服务器子类覆盖为两个区块."""
+        frm_ssh = ttk.LabelFrame(parent, text="SSH 连接")
+        frm_ssh.pack(fill="x")
+        frm_ssh.columnconfigure(1, weight=1)
+        frm_ssh.columnconfigure(5, weight=1)
+
+        ttk.Label(frm_ssh, text="主机:").grid(row=0, column=0, sticky="e", padx=4, pady=2)
+        self.var_host = tk.StringVar(value="192.168.212.151")
+        ttk.Entry(frm_ssh, textvariable=self.var_host, width=18).grid(row=0, column=1, sticky="we", padx=4, pady=2)
+        ttk.Label(frm_ssh, text="端口:").grid(row=0, column=2, sticky="e", padx=4, pady=2)
+        self.var_port = tk.StringVar(value="22")
+        ttk.Entry(frm_ssh, textvariable=self.var_port, width=5).grid(row=0, column=3, sticky="w", padx=4, pady=2)
+        ttk.Label(frm_ssh, text="用户:").grid(row=0, column=4, sticky="e", padx=4, pady=2)
+        self.var_user = tk.StringVar(value="root")
+        ttk.Entry(frm_ssh, textvariable=self.var_user, width=14).grid(row=0, column=5, sticky="we", padx=4, pady=2)
+        ttk.Label(frm_ssh, text="密码:").grid(row=0, column=6, sticky="e", padx=4, pady=2)
+        self.var_pwd = tk.StringVar()
+        ttk.Entry(frm_ssh, textvariable=self.var_pwd, show="*", width=14).grid(row=0, column=7, sticky="we", padx=4, pady=2)
+
+    def _validate_login(self, login):
+        """校验登录信息, 返回 (ok, error_msg). 同主机模式校验单条; 子类覆盖."""
+        if not login.get("host"):
+            return False, "请填写 SSH 主机"
+        if not login.get("password"):
+            return False, "请填写 SSH 密码"
+        return True, ""
+
+    def _session_key_extra(self):
+        """断点会话 key 的额外片段; 跨服务器模式返回两侧主机标识以隔离会话库."""
+        return ""
 
     # ---------- SSH 参数 ----------
     def _collect_login(self):
@@ -1276,13 +1338,10 @@ class ModeTab(ttk.Frame):
             except Exception as e:
                 messagebox.showerror("SSH 错误", str(e))
                 return
-            if not login["host"]:
-                messagebox.showerror("错误", "请填写 SSH 主机")
+            _ok, _err = self._validate_login(login)
+            if not _ok:
+                messagebox.showerror("错误", _err)
                 return
-            if not login["password"]:
-                messagebox.showerror("错误", "请填写 SSH 密码")
-                return
-
         try:
             threshold = float(self.var_threshold.get())
             assert 0 <= threshold <= 100
@@ -1302,7 +1361,8 @@ class ModeTab(ttk.Frame):
         key_src = "|".join(
             [self.mode]
             + [f"{p['side_a_dir']}<->{p['side_b_dir']}" for p in self.pairs]
-            + [f"th={threshold}", f"lv={compare_level}"])
+            + [f"th={threshold}", f"lv={compare_level}",
+               self._session_key_extra()])
         skey = _hl.md5(key_src.encode("utf-8",
                                       errors="surrogateescape")).hexdigest()[:16]
         sess_dir = os.path.join(self.log_dir, "sessions")
@@ -1641,6 +1701,96 @@ class ModeTab(ttk.Frame):
 
 
 # ===========================================================================
+# 跨服务器远程对比 Tab: side A / side B 分别连接不同 SSH 主机
+# ===========================================================================
+class CrossRemoteTab(ModeTab):
+    """保留原「同主机 A 目录 vs B 目录」之外, 新增「远程1 vs 远程2」跨主机对比.
+
+    底层 side_type 仍为 remote-remote; 用独立 mode key(MODE_CROSS)做 GUI 消息
+    路由与断点会话隔离; 每个 pair 挂 client_a / client_b 两个不同主机的连接.
+    """
+
+    def __init__(self, master, log_dir, app):
+        super().__init__(master, MODE_CROSS, log_dir, app)
+
+    # ---------- UI: 两个 SSH 连接块 ----------
+    def _build_ssh(self, parent):
+        fa = ttk.LabelFrame(parent, text="SSH 连接 — side A (远程主机 1)")
+        fa.pack(fill="x")
+        self._ssh_fields(fa, "a")
+        fb = ttk.LabelFrame(parent, text="SSH 连接 — side B (远程主机 2)")
+        fb.pack(fill="x", pady=(4, 0))
+        self._ssh_fields(fb, "b")
+
+    def _ssh_fields(self, frm, which):
+        frm.columnconfigure(1, weight=1)
+        frm.columnconfigure(5, weight=1)
+        ttk.Label(frm, text="主机:").grid(row=0, column=0, sticky="e", padx=4, pady=2)
+        setattr(self, f"var_host_{which}", tk.StringVar(value="192.168.212.151"))
+        ttk.Entry(frm, textvariable=getattr(self, f"var_host_{which}"),
+                  width=18).grid(row=0, column=1, sticky="we", padx=4, pady=2)
+        ttk.Label(frm, text="端口:").grid(row=0, column=2, sticky="e", padx=4, pady=2)
+        setattr(self, f"var_port_{which}", tk.StringVar(value="22"))
+        ttk.Entry(frm, textvariable=getattr(self, f"var_port_{which}"),
+                  width=5).grid(row=0, column=3, sticky="w", padx=4, pady=2)
+        ttk.Label(frm, text="用户:").grid(row=0, column=4, sticky="e", padx=4, pady=2)
+        setattr(self, f"var_user_{which}", tk.StringVar(value="root"))
+        ttk.Entry(frm, textvariable=getattr(self, f"var_user_{which}"),
+                  width=14).grid(row=0, column=5, sticky="we", padx=4, pady=2)
+        ttk.Label(frm, text="密码:").grid(row=0, column=6, sticky="e", padx=4, pady=2)
+        setattr(self, f"var_pwd_{which}", tk.StringVar())
+        ttk.Entry(frm, textvariable=getattr(self, f"var_pwd_{which}"),
+                  show="*", width=14).grid(row=0, column=7, sticky="we", padx=4, pady=2)
+
+    # ---------- 登录信息 ----------
+    def _login_for(self, which):
+        return {
+            "host": getattr(self, f"var_host_{which}").get().strip(),
+            "port": int(getattr(self, f"var_port_{which}").get()),
+            "user": getattr(self, f"var_user_{which}").get().strip(),
+            "password": getattr(self, f"var_pwd_{which}").get(),
+        }
+
+    def _collect_login(self):
+        return {"cross": True,
+                "a": self._login_for("a"),
+                "b": self._login_for("b")}
+
+    def _validate_login(self, login):
+        for w, tag in (("a", "side A"), ("b", "side B")):
+            li = login[w]
+            if not li.get("host"):
+                return False, f"请填写 {tag} 的 SSH 主机"
+            if not li.get("password"):
+                return False, f"请填写 {tag} 的 SSH 密码"
+        return True, ""
+
+    def _session_key_extra(self):
+        la, lb = self._login_for("a"), self._login_for("b")
+        return f"A={la['host']}:{la['port']}|B={lb['host']}:{lb['port']}"
+
+    # ---------- 目录对: 底层 side_type 用 remote-remote ----------
+    def _add_pair(self, silent=False):
+        a = self.var_a.get().strip()
+        b = self.var_b.get().strip()
+        if not a or not b:
+            if not silent:
+                messagebox.showerror("错误", "请填写 side A 和 side B")
+            return False
+        pair = core.make_pair("", a, b, MODE_REMOTE_REMOTE)
+        for p in self.pairs:
+            if p["side_a_dir"] == pair["side_a_dir"] \
+               and p["side_b_dir"] == pair["side_b_dir"]:
+                if not silent:
+                    messagebox.showinfo("已存在", "该目录对已在列表")
+                return True
+        self.pairs.append(pair)
+        self._refresh_pairs()
+        self._log(f"[目录对] + {pair['label']}  {pair['side_a_dir']} <-> {pair['side_b_dir']}")
+        return True
+
+
+# ===========================================================================
 # 主应用
 # ===========================================================================
 
@@ -1656,6 +1806,9 @@ class FileCompareApp(tk.Tk):
         y = max(0, (sh - h) // 2 - 20)
         self.geometry(f"{w}x{h}+{x}+{y}")
         self.minsize(980, 620)
+
+        # 关闭窗口时清扫描缓存 (分桶模式残留 tmpdir 一起清理)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self.queue: queue.Queue = queue.Queue()
         self.tabs: Dict[str, ModeTab] = {}
@@ -1683,6 +1836,24 @@ class FileCompareApp(tk.Tk):
             mt.pack(fill="both", expand=True)
             self.tabs[mode] = mt
 
+        # ---- 跨服务器远程对比 (side A / side B 为不同 SSH 主机) ----
+        cross_dir = os.path.join("logs", MODE_CROSS)
+        os.makedirs(cross_dir, exist_ok=True)
+        frm_cr = ttk.Frame(top)
+        top.add(frm_cr, text="⑥  跨服务器远程对比")
+        crt = CrossRemoteTab(frm_cr, cross_dir, self)
+        crt.pack(fill="both", expand=True)
+        self.tabs[MODE_CROSS] = crt
+
+        # ---- 独立功能 TAB (与对比逻辑完全解耦) ----
+        from download_tabs import SshDownloadTab, DbDownloadTab
+        frm_dl = ttk.Frame(top)
+        top.add(frm_dl, text="④  SSH 目录下载")
+        SshDownloadTab(frm_dl).pack(fill="both", expand=True)
+        frm_db = ttk.Frame(top)
+        top.add(frm_db, text="⑤  数据库路径下载")
+        DbDownloadTab(frm_db).pack(fill="both", expand=True)
+
         top.bind("<<NotebookTabChanged>>", self._on_tab_changed)
         self.after(100, self._drain)
 
@@ -1704,6 +1875,14 @@ class FileCompareApp(tk.Tk):
                 pane.sashpos(0, int(w * 0.5))
         except Exception:
             pass
+
+    def _on_close(self):
+        """窗口关闭: 清扫描缓存 (含分桶模式残留 tmpdir) 并退出."""
+        try:
+            core.clear_scan_cache()
+        except Exception:
+            pass
+        self.destroy()
 
     def _handle_msg(self, msg):
         mode = msg[0]

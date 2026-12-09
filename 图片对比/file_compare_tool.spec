@@ -1,9 +1,10 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_submodules
 
-hiddenimports = ['paramiko', 'cryptography', 'cryptography.hazmat.primitives.ciphers.algorithms', 'cryptography.hazmat.backends', 'nacl', 'nacl.public', 'bcrypt', 'pycparser', 'cffi', 'PIL', 'PIL.Image', '_cffi_backend', 'session_store', 'sqlite3']
+hiddenimports = ['paramiko', 'cryptography', 'cryptography.hazmat.primitives.ciphers.algorithms', 'cryptography.hazmat.backends', 'nacl', 'nacl.public', 'bcrypt', 'pycparser', 'cffi', 'PIL', 'PIL.Image', '_cffi_backend', 'session_store', 'sqlite3', 'download_tabs', 'pymysql', 'pymysql.charset', 'pymysql.connections']
 hiddenimports += collect_submodules('paramiko')
 hiddenimports += collect_submodules('cryptography')
+hiddenimports += collect_submodules('pymysql')
 
 
 a = Analysis(
