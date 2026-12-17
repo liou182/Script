@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录 · FileHub</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="center">
+<main class="card login-card">
+  <h1>FileHub</h1>
+  <p class="muted">文件上传服务</p>
+  {{if .Error}}<div class="alert bad">{{.Error}}</div>{{end}}
+  <form method="post" action="/login">
+    <label>账号
+      <input name="username" value="{{.Username}}" autocomplete="username" maxlength="32" required autofocus>
+    </label>
+    <label>密码
+      <input name="password" type="password" autocomplete="current-password" required>
+    </label>
+    <button class="btn primary block" type="submit">登录</button>
+  </form>
+</main>
+</body>
+</html>

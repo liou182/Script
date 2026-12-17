@@ -1,0 +1,7 @@
+filehub.exe
+dist/
+release/
+data/
+logs/
+*.pid
+*.log

@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>用户管理 · FileHub</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">FileHub 管理</div>
+  <div class="who">
+    <span class="badge">{{.User.Username}}</span>
+    <form method="post" action="/logout">
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <button class="btn ghost" type="submit">退出</button>
+    </form>
+  </div>
+</header>
+
+<main class="wrap">
+  {{if .Flash}}<div class="alert">{{.Flash}}</div>{{end}}
+
+  <section class="card">
+    <h2>主目录</h2>
+    <p class="muted">所有普通用户的文件保存于「主目录 / 账号名」下，修改后立即生效。</p>
+    <form method="post" action="/admin/settings/root" class="inline">
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <input name="upload_root" value="{{.RootDir}}" placeholder="例如 D:\\file" class="dir-input">
+      <button class="btn primary small" type="submit">保存主目录</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>新建账号</h2>
+    <form class="grid-form" method="post" action="/admin/users/create">
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <label>账号
+        <input name="username" required pattern="[A-Za-z0-9][A-Za-z0-9_\-]{2,31}" maxlength="32" placeholder="3-32 位字母数字">
+      </label>
+      <label>初始密码
+        <input name="password" type="password" required autocomplete="new-password">
+      </label>
+      <label>角色
+        <select name="role">
+          <option value="user">普通用户</option>
+          <option value="admin">管理员</option>
+        </select>
+      </label>
+      <button class="btn primary" type="submit">创建</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>账号列表</h2>
+    <table class="users">
+      <thead>
+        <tr><th>账号</th><th>角色</th><th>状态</th><th>操作</th></tr>
+      </thead>
+      <tbody>
+        {{range .Users}}
+        <tr>
+          <td class="mono">{{.Username}}{{if .IsSelf}} <span class="tag">当前</span>{{end}}</td>
+          <td>{{.RoleText}}</td>
+          <td>{{.StatusText}}</td>
+          <td class="ops">
+            <form method="post" action="/admin/users/password" class="inline js-reset">
+              <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+              <input type="hidden" name="username" value="{{.Username}}">
+              <input type="hidden" name="password" value="">
+              <button class="btn small" type="submit">重置密码</button>
+            </form>
+            <form method="post" action="/admin/users/toggle" class="inline">
+              <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+              <input type="hidden" name="username" value="{{.Username}}">
+              <input type="hidden" name="disabled" value="{{if .Disabled}}false{{else}}true{{end}}">
+              <button class="btn small" type="submit" {{if .IsSelf}}disabled{{end}}>{{.ToggleText}}</button>
+            </form>
+            <form method="post" action="/admin/users/delete" class="inline"
+                  data-confirm="确认删除账号 {{.Username}}？已上传的文件会保留在磁盘上。">
+              <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+              <input type="hidden" name="username" value="{{.Username}}">
+              <button class="btn small danger" type="submit" {{if .IsSelf}}disabled{{end}}>删除</button>
+            </form>
+          </td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </section>
+</main>
+<script src="/static/admin.js"></script>
+</body>
+</html>

@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>我的文件 · FileHub</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">FileHub</div>
+  <div class="who">
+    <span class="badge">{{.User.Username}}</span>
+    <form method="post" action="/logout">
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <button class="btn ghost" type="submit">退出</button>
+    </form>
+  </div>
+</header>
+
+<main class="explorer" id="explorer" data-csrf="{{.CSRF}}">
+  <aside class="sidebar">
+    <div class="sidebar-title">目录</div>
+    <ul class="tree" id="tree"></ul>
+  </aside>
+
+  <section class="pane">
+    <div class="toolbar">
+      <button class="btn small" id="btn-up" type="button">上级</button>
+      <button class="btn small primary" id="btn-upload" type="button">上传文件</button>
+      <button class="btn small" id="btn-upload-dir" type="button">上传文件夹</button>
+      <button class="btn small" id="btn-mkdir" type="button">新建文件夹</button>
+      <button class="btn small" id="btn-paste" type="button" disabled>粘贴</button>
+      <button class="btn small danger" id="btn-delete-selected" type="button" disabled>删除选中</button>
+      <button class="btn small" id="btn-refresh" type="button">刷新</button>
+      <input type="file" id="file-input" multiple hidden>
+      <input type="file" id="folder-input" webkitdirectory directory multiple hidden>
+    </div>
+
+    <nav class="crumb" id="crumb"></nav>
+
+    <div class="upload-banner" id="upload-banner" hidden>
+      <div class="upload-meta">
+        <span id="upload-label">准备上传…</span>
+        <span class="upload-percent" id="upload-percent">0%</span>
+        <span class="upload-warn">请勿关闭/刷新页面</span>
+        <button class="btn small danger" id="btn-cancel-upload" type="button">停止上传</button>
+      </div>
+      <div class="progress"><div class="bar" id="bar"></div></div>
+    </div>
+
+    <div class="table-wrap">
+      <table class="file-table">
+        <thead>
+          <tr>
+            <th class="col-check"><input type="checkbox" id="check-all" title="全选"></th>
+            <th>名称</th>
+            <th class="col-size">大小</th>
+            <th class="col-type">类型</th>
+            <th class="col-time">修改日期</th>
+            <th class="col-ops">操作</th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+
+    <div class="statusbar" id="status"></div>
+  </section>
+</main>
+
+<div class="ctx-menu" id="ctx-menu" hidden></div>
+
+<script src="/static/explorer.js"></script>
+</body>
+</html>
